@@ -31,7 +31,7 @@ function makeFakeDb(projectsRoot) {
     updateProject: (id, patch) => {
       const row = rows.projects.find(r => r.id === id);
       if (!row) return 0;
-      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified']) {
+      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir']) {
         if (key in patch) row[key] = patch[key];
       }
       return 1;
@@ -281,6 +281,30 @@ test('remove asks first for local changes, runs the pre-remove command, and can 
     assert.equal(forced.ok, true, forced.error);
     assert.equal(gitIn(t.app, 'branch', '--list', 'wip'), '');
   } finally {
+    t.cleanup();
+  }
+});
+
+test('the worktree holding the notes is kept, and notesDir follows a move', { skip }, async () => {
+  const t = await setup();
+  const marker = path.join(t.base, 'pre-remove.log');
+  try {
+    const made = await worktrees.createWorktree(t.projectId, { repoPath: t.app, mode: 'new', branch: 'notes', attach: true });
+    const wt = made.worktree.path;
+    t.db.getProject(t.projectId).notesDir = path.join(wt, 'docs', 'switchboard');
+    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo ${branchVar}>> "${marker}"` });
+
+    const refused = await worktrees.removeWorktree(t.projectId, wt, { force: true });
+    assert.match(refused.error, /holds this project's plan and todos/);
+    assert.ok(fs.existsSync(wt));
+    assert.ok(!fs.existsSync(marker), 'the pre-remove command did not run');
+
+    const to = path.join(t.base, 'elsewhere');
+    assert.equal((await worktrees.moveWorktree(t.projectId, wt, to)).ok, true);
+    assert.equal(t.db.getProject(t.projectId).notesDir, path.join(to, 'docs', 'switchboard'));
+    assert.equal(projects.readProjectPlan(t.projectId).notesError, null);
+  } finally {
+    projects.stopPlanWatchers();
     t.cleanup();
   }
 });

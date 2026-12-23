@@ -647,6 +647,9 @@ async function runPostCreate(projectId, worktreePath) {
 async function removeWorktree(projectId, worktreePath, opts = {}) {
   const context = await requireProjectWorktree(projectId, worktreePath);
   const { worktree, mainPath, folder } = context;
+  // Before anything runs: the checkout may be where the project's notes are.
+  const notesError = projects.notesDetachError(projectId, worktree.path, { removesCheckout: true });
+  if (notesError) return { error: notesError };
   if (worktree.locked && !opts.unlock) {
     return { error: `The worktree is locked${worktree.lockReason ? `: ${worktree.lockReason}` : ''}`, locked: true };
   }

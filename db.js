@@ -212,7 +212,6 @@ db.exec(`
     branchName TEXT,
     created TEXT NOT NULL,
     modified TEXT NOT NULL,
-    storage TEXT NOT NULL DEFAULT 'separate',
     notesDir TEXT
   )
 `);
@@ -309,9 +308,8 @@ db.exec(`
   // counts, so the renderer decides from the timestamp alone.
   if (!cols.has('snoozedUntil')) db.exec('ALTER TABLE projects ADD COLUMN snoozedUntil TEXT');
   if (!cols.has('snoozedAt')) db.exec('ALTER TABLE projects ADD COLUMN snoozedAt TEXT');
-  // Where the plan, todos and memory live: 'separate' (in the project folder)
-  // or 'repo' (in notesDir, relative to root). Both are fixed at creation.
-  if (!cols.has('storage')) db.exec("ALTER TABLE projects ADD COLUMN storage TEXT NOT NULL DEFAULT 'separate'");
+  // The folder holding the plan, tracker and todos, as an absolute path inside
+  // an attached repository. Null: the project folder.
   if (!cols.has('notesDir')) db.exec('ALTER TABLE projects ADD COLUMN notesDir TEXT');
 }
 // Which session started or finished a plan phase or a todo. Items are matched
@@ -444,8 +442,8 @@ const stmts = {
   projectGet: db.prepare('SELECT * FROM projects WHERE id = ?'),
   projectGetBySlug: db.prepare('SELECT * FROM projects WHERE slug = ?'),
   projectInsert: db.prepare(`
-    INSERT INTO projects (id, name, slug, root, status, sharedBranch, branchName, created, modified, storage, notesDir)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO projects (id, name, slug, root, status, sharedBranch, branchName, created, modified, notesDir)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `),
   projectDelete: db.prepare('DELETE FROM projects WHERE id = ?'),
   projectFoldersList: db.prepare('SELECT * FROM project_folders WHERE projectId = ? ORDER BY sortOrder, path'),
@@ -686,7 +684,7 @@ function deleteSetting(key) {
 
 // --- Project functions ---
 
-const PROJECT_PATCH_KEYS = ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified'];
+const PROJECT_PATCH_KEYS = ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir'];
 const TRACK_PATCH_KEYS = ['name', 'cwd', 'cli', 'status', 'sortOrder'];
 const SCHEDULE_PATCH_KEYS = ['name', 'trackId', 'cwd', 'prompt', 'every', 'atHour', 'atMinute', 'weekday', 'cron', 'cli', 'enabled', 'catchUp', 'lastRunAt', 'lastSessionId', 'sessionConfig'];
 
@@ -707,7 +705,7 @@ function insertProject(row) {
     row.id, row.name, row.slug, row.root,
     row.status || 'active', row.sharedBranch === false ? 0 : 1, row.branchName || null,
     row.created, row.modified,
-    row.storage || 'separate', row.notesDir || null
+    row.notesDir || null
   );
 }
 

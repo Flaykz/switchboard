@@ -54,7 +54,7 @@ function makeFakeDb({ global = {} } = {}) {
     updateProject: (id, patch) => {
       const row = rows.projects.find(r => r.id === id);
       if (!row) return 0;
-      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified']) {
+      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir']) {
         if (key in patch) row[key] = key === 'sharedBranch' ? (patch[key] ? 1 : 0) : patch[key];
       }
       return 1;
@@ -1483,52 +1483,536 @@ test('projectGitGraphCommitDetail/CompareDetail/FileAtRevision/FileDiffBetween a
   }
 });
 
-test('projects are separate by default and expose storage and notesDir to the page', async () => {
-  const t = setup();
-  try {
-    const { project } = await projects.createProject({ name: 'Plain', storage: 'repo', notesDir: 'docs' });
-    assert.equal(project.storage, 'separate', 'no API creates a repo project yet');
-    assert.equal(project.notesDir, null);
+// --- Notes kept in an attached repository (notesDir) ---
 
-    Object.assign(t.db.rows.projects[0], { storage: 'repo', notesDir: 'docs/switchboard' });
-    const node = projects.updateProject(project.id, { name: 'Renamed' }).project;
-    assert.equal(node.storage, 'repo');
-    assert.equal(node.notesDir, 'docs/switchboard');
-  } finally { t.cleanup(); }
+function linkDir(target, at) {
+  fs.symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+/** A project whose notes are in a fresh repository. */
+async function repoProject(t, name = 'In repo') {
+  const repo = makeRepo();
+  const { project, error } = await projects.createProject({ name, folders: [{ path: repo }], notesFolder: repo });
+  assert.equal(error, undefined);
+  return { repo, project, dir: path.join(repo, 'docs', 'switchboard') };
+}
+
+/** Collects the watcher's events; next() resolves once the check passes. */
+function watchPlans(sessions = new Map()) {
+  const events = [];
+  projects.initPlanWatch({ activeSessions: sessions, send: (channel, id) => events.push([channel, id]) });
+  return {
+    events,
+    async next(check = () => true, ms = 5000) {
+      const from = events.length;
+      const deadline = Date.now() + ms;
+      while (!(events.length > from && check())) {
+        assert.ok(Date.now() < deadline, 'no watcher event');
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    },
+  };
+}
+
+const settle = (ms = 600) => new Promise(resolve => setTimeout(resolve, ms));
+
+test('without notesFolder a project keeps its notes at the root, whatever notesDir the page sends', async () => {
+  const t = setup();
+  const elsewhere = tmpDir('switchboard-elsewhere-');
+  try {
+    const { project } = await projects.createProject({ name: 'Plain', notesDir: elsewhere });
+    assert.equal(project.notesDir, null);
+    assert.equal(project.notesError, null);
+    assert.ok(!('storage' in project));
+    const brief = fs.readFileSync(path.join(project.root, 'CLAUDE.md'), 'utf8');
+    for (const name of ['plan.md', 'plan-tracker.md', 'todos.md', 'memory.md']) {
+      assert.ok(brief.includes(path.join(project.root, name)), name);
+    }
+    assert.equal(projects.appendPlanItem(project.id, 'todos', 'here').ok, true);
+    assert.ok(fs.existsSync(path.join(project.root, 'todos.md')));
+    assert.equal(projects.readProjectPlan(project.id).notesError, null);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+  } finally { rm(elsewhere); t.cleanup(); }
 });
 
-test('a repo project reads, writes and watches its notes in notesDir', { timeout: 10000 }, async () => {
+test('notesFolder puts the notes in docs/switchboard of that folder, created at the first write', { skip: !haveGit && 'git not installed' }, async () => {
   const t = setup();
-  const sessions = new Map([['s1', { projectId: null, _openedAt: 1 }]]);
+  let repo;
   try {
-    const { project } = await projects.createProject({ name: 'In repo' });
-    Object.assign(t.db.rows.projects[0], { storage: 'repo', notesDir: 'docs/switchboard' });
-    const dir = path.join(project.root, 'docs', 'switchboard');
-    fs.mkdirSync(dir, { recursive: true });
-    sessions.get('s1').projectId = project.id;
-
-    assert.equal(projects.createProjectFile(project.id, 'memory.md').filePath, path.join(dir, 'memory.md'));
-    assert.deepEqual(projects.appendPlanItem(project.id, 'todos', 'first'), { ok: true });
-    const plan = projects.readProjectPlan(project.id);
-    assert.equal(plan.todosPath, path.join(dir, 'todos.md'));
-    assert.equal(plan.trackerPath, path.join(dir, 'plan-tracker.md'));
-    assert.equal(plan.planPath, path.join(dir, 'plan.md'));
-    assert.equal(plan.todos[0].text, 'first');
-    assert.equal(projects.editPlanItem(project.id, 'todos', plan.todos[0].line, 'second').ok, true);
-
-    await projects.syncProjectBrief(project.id);
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    assert.equal(project.notesDir, dir);
+    assert.equal(project.notesError, null);
+    assert.deepEqual(fs.readdirSync(dir), ['instructions.md'], 'only the instructions are made up front');
     const brief = fs.readFileSync(path.join(project.root, 'CLAUDE.md'), 'utf8');
-    assert.ok(brief.includes(path.join(dir, 'plan.md')), 'the brief points into notesDir');
+    for (const name of ['plan.md', 'plan-tracker.md', 'todos.md']) assert.ok(brief.includes(path.join(dir, name)), name);
+    assert.ok(brief.includes(path.join(project.root, 'memory.md')));
+    assert.ok(!brief.includes(path.join(project.root, 'plan.md')));
 
-    let changed;
-    const seen = new Promise(resolve => { changed = resolve; });
-    projects.initPlanWatch({ activeSessions: sessions, send: (channel) => changed(channel) });
-    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] second\n');
-    assert.equal(await seen, 'project-plan-changed');
-    assert.deepEqual(t.db.listPlanLinks(project.id).map(l => [l.itemText, l.sessionId]), [['second', 's1']]);
+    const empty = projects.readProjectPlan(project.id);
+    assert.equal(empty.notesError, null, 'a missing docs/switchboard is an empty plan');
+    assert.equal(empty.hasTracker, false);
+    assert.equal(projects.readNote(project.id, 'plan.md').code, 'ENOENT');
+    assert.deepEqual(fs.readdirSync(dir), ['instructions.md'], 'reading creates nothing');
 
-    assert.equal(projects.setPlanItem(project.id, 'todos', 0, false).ok, true);
-    assert.equal(fs.readFileSync(path.join(dir, 'todos.md'), 'utf8'), '- [ ] second\n');
-    for (const name of ['plan.md', 'todos.md', 'memory.md']) assert.ok(!fs.existsSync(path.join(project.root, name)), name);
-  } finally { projects.stopPlanWatchers(); t.cleanup(); }
+    assert.equal(projects.appendPlanItem(project.id, 'todos', 'first').ok, true);
+    assert.equal(projects.createProjectFile(project.id, 'plan-tracker.md').filePath, path.join(dir, 'plan-tracker.md'));
+    assert.equal(projects.createProjectFile(project.id, 'memory.md').filePath, path.join(project.root, 'memory.md'));
+    let plan = projects.readProjectPlan(project.id);
+    assert.equal(plan.todosPath, path.join(dir, 'todos.md'));
+    assert.equal(projects.editPlanItem(project.id, 'todos', plan.todos[0].line, 'second').ok, true);
+    plan = projects.readProjectPlan(project.id);
+    assert.equal(projects.setPlanItem(project.id, 'todos', plan.todos[0].line, true).ok, true);
+    assert.match(fs.readFileSync(path.join(dir, 'todos.md'), 'utf8'), /- \[x\] second/);
+
+    const loaded = projects.readNote(project.id, 'todos.md').content;
+    assert.equal(projects.saveNote(project.id, 'todos.md', 'from the editor\n', loaded).ok, true);
+    assert.equal(projects.readNote(project.id, 'todos.md').content, 'from the editor\n');
+    assert.equal(projects.readNote(project.id, 'todos.md').filePath, path.join(dir, 'todos.md'));
+    assert.equal(projects.saveNote(project.id, 'plan.md', 'x', '').code, 'NOTE_CONFLICT');
+    for (const name of ['plan.md', 'plan-tracker.md', 'todos.md']) assert.ok(!fs.existsSync(path.join(project.root, name)), name);
+  } finally { if (repo) rm(repo); t.cleanup(); }
+});
+
+test('adoptPlan writes into the repository, and the root\'s own plan.md is not the plan', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const plans = tmpDir('switchboard-plans-');
+  let repo;
+  try {
+    projects.init({ db: t.db, log: { info() {}, error() {} }, buildProjectsFromCache: () => [], plansDir: plans });
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    fs.writeFileSync(path.join(repo, 'plan.md'), 'the repository\'s own plan\n');
+    fs.writeFileSync(path.join(project.root, 'plan.md'), 'a stray root plan\n');
+    assert.equal(projects.readProjectPlan(project.id).hasPlan, false);
+    fs.writeFileSync(path.join(plans, 'a.md'), 'adopted\n');
+    assert.deepEqual(projects.adoptPlan(project.id, 'a.md'), { ok: true, planPath: path.join(dir, 'plan.md') });
+    assert.equal(projects.adoptPlan(project.id, 'a.md').exists, true);
+    assert.equal(projects.readProjectPlan(project.id).hasPlan, true);
+    assert.equal(fs.readFileSync(path.join(repo, 'plan.md'), 'utf8'), 'the repository\'s own plan\n');
+    assert.equal(fs.readFileSync(path.join(project.root, 'plan.md'), 'utf8'), 'a stray root plan\n');
+  } finally { rm(plans); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('notes already in the repository are taken over, never overwritten', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const repo = makeRepo();
+  try {
+    const dir = path.join(repo, 'docs', 'switchboard');
+    fs.mkdirSync(dir, { recursive: true });
+    const files = { 'plan.md': '# Team plan\n\nShip it.\n', 'plan-tracker.md': '## Phase 1: A\n- [x] done\n', 'todos.md': '- [ ] theirs\n' };
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+    const { project } = await projects.createProject({ name: 'Join', folders: [{ path: repo }], notesFolder: repo });
+    for (const [name, text] of Object.entries(files)) {
+      assert.equal(projects.createProjectFile(project.id, name).created, false);
+      assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), text);
+    }
+    assert.equal(projects.readProjectPlan(project.id).todos[0].text, 'theirs');
+    projects.appendPlanItem(project.id, 'todos', 'mine');
+    assert.deepEqual(projects.readProjectPlan(project.id).todos.map(i => i.text), ['theirs', 'mine']);
+  } finally { rm(repo); t.cleanup(); }
+});
+
+test('createProject refuses a notes folder it cannot use, before writing anything', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const repo = makeRepo();
+  const plain = tmpDir('switchboard-plain-');
+  const outside = tmpDir('switchboard-outside-');
+  try {
+    const attempt = async (spec) => {
+      const result = await projects.createProject({ name: 'Nope', ...spec });
+      assert.equal(t.db.rows.projects.length, 0);
+      assert.deepEqual(fs.readdirSync(t.root), []);
+      return result.error;
+    };
+    const with_ = (folder) => ({ folders: [{ path: folder }], notesFolder: folder });
+    assert.match(await attempt({ folders: [{ path: repo }], notesFolder: plain }), /one of the attached folders/);
+    assert.match(await attempt({ folders: [{ path: repo }], notesFolder: 'relative' }), /absolute/);
+    assert.match(await attempt({ folders: [{ path: repo }], notesFolder: 42 }), /absolute/);
+    assert.match(await attempt(with_(plain)), /not inside a git repository/);
+    assert.match(await attempt(with_(path.join(plain, 'gone'))), /Not a directory/);
+    assert.match(await attempt({ folders: [{ path: repo, mode: 'worktree' }], notesFolder: repo }), /attached in place/);
+
+    linkDir(outside, path.join(repo, 'docs'));
+    assert.match(await attempt(with_(repo)), /links outside the repository/);
+    fs.rmSync(path.join(repo, 'docs'));
+    fs.mkdirSync(path.join(repo, 'docs'));
+    linkDir(path.join(outside, 'not-there'), path.join(repo, 'docs', 'switchboard'));
+    assert.match(await attempt(with_(repo)), /broken link/);
+    fs.rmSync(path.join(repo, 'docs', 'switchboard'));
+    fs.writeFileSync(path.join(repo, 'docs', 'switchboard'), 'a file');
+    assert.match(await attempt(with_(repo)), /not a folder/);
+    assert.deepEqual(fs.readdirSync(outside), []);
+  } finally { rm(repo); rm(plain); rm(outside); t.cleanup(); }
+});
+
+test('a subfolder of a repository works, and a link staying inside it is followed', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const repo = makeRepo();
+  try {
+    const app = path.join(repo, 'app');
+    fs.mkdirSync(path.join(repo, 'shared-docs'));
+    fs.mkdirSync(app);
+    linkDir(path.join(repo, 'shared-docs'), path.join(app, 'docs'));
+    const { project, error } = await projects.createProject({ name: 'Sub', folders: [{ path: app }], notesFolder: app });
+    assert.equal(error, undefined);
+    assert.equal(projects.appendPlanItem(project.id, 'todos', 'x').ok, true);
+    assert.ok(fs.existsSync(path.join(repo, 'shared-docs', 'switchboard', 'todos.md')));
+  } finally { rm(repo); t.cleanup(); }
+});
+
+test('a link that appears later, or a note that is not a regular file, is refused', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const outside = tmpDir('switchboard-outside-');
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    // A directory link stands in for a committed file link (no file symlinks on Windows).
+    fs.mkdirSync(dir, { recursive: true });
+    linkDir(outside, path.join(dir, 'todos.md'));
+    assert.match(projects.readNote(project.id, 'todos.md').error, /not a regular file/);
+    assert.match(projects.appendPlanItem(project.id, 'todos', 'x').error, /not a regular file/);
+    assert.match(projects.readProjectPlan(project.id).notesError, /not a regular file/);
+
+    rm(path.join(repo, 'docs'));
+    fs.writeFileSync(path.join(outside, 'todos.md'), '- [ ] secret\n');
+    fs.mkdirSync(path.join(repo, 'docs'));
+    linkDir(outside, dir);
+    const plan = projects.readProjectPlan(project.id);
+    assert.match(plan.notesError, /links outside/);
+    assert.deepEqual(plan.todos, []);
+    assert.equal(projects.readNote(project.id, 'todos.md').code, 'NOTES_UNAVAILABLE');
+    assert.match(projects.saveNote(project.id, 'todos.md', 'x').error, /links outside/);
+    assert.match(projects.setPlanItem(project.id, 'todos', 0, true).error, /links outside/);
+    assert.match(projects.editPlanItem(project.id, 'todos', 0, 'x').error, /links outside/);
+    assert.match(projects.createProjectFile(project.id, 'plan.md').error, /links outside/);
+    assert.deepEqual(fs.readdirSync(outside), ['todos.md']);
+    assert.equal(fs.readFileSync(path.join(outside, 'todos.md'), 'utf8'), '- [ ] secret\n');
+
+    for (const name of ['CLAUDE.md', '../README.md', path.join(repo, 'README.md')]) {
+      assert.match(projects.readNote(project.id, name).error, /Not a project file/);
+      assert.match(projects.saveNote(project.id, name, 'x').error, /Not a project file/);
+    }
+  } finally { if (repo) rm(repo); rm(outside); t.cleanup(); }
+});
+
+test('the folder holding the notes cannot be detached', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const other = tmpDir('switchboard-other-');
+  let repo;
+  try {
+    let project;
+    ({ repo, project } = await repoProject(t));
+    await projects.attachFolder(project.id, { path: other });
+    assert.match((await projects.detachFolder(project.id, repo)).error, /holds this project's plan and todos/);
+    assert.equal(t.db.listProjectFolders(project.id).length, 2);
+    assert.equal((await projects.detachFolder(project.id, other)).ok, true);
+    rm(repo);
+    assert.match((await projects.detachFolder(project.id, repo)).error, /holds this project's plan/, 'missing or not');
+  } finally { rm(other); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('notesDir follows the folder that moves', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const parent = tmpDir('switchboard-moved-');
+  let repo;
+  try {
+    let project;
+    ({ repo, project } = await repoProject(t));
+    projects.appendPlanItem(project.id, 'todos', 'travels');
+    const watch = watchPlans();
+    const to = path.join(parent, 'repo');
+    fs.renameSync(repo, to);
+    const moved = await projects.moveFolderPath(project.id, repo, to);
+    const dir = path.join(to, 'docs', 'switchboard');
+    assert.equal(moved.project.notesDir, dir);
+    assert.equal(moved.project.notesError, null);
+    assert.equal(projects.readProjectPlan(project.id).todos[0].text, 'travels');
+    assert.ok(fs.readFileSync(path.join(project.root, 'CLAUDE.md'), 'utf8').includes(path.join(dir, 'plan.md')));
+    await settle(200);
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [ ] edited after the move\n');
+    await watch.next();
+  } finally { projects.stopPlanWatchers(); rm(parent); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('a missing repository is reported and never recreated', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const plans = tmpDir('switchboard-plans-');
+  let repo;
+  try {
+    projects.init({ db: t.db, log: { info() {}, error() {} }, buildProjectsFromCache: () => [], plansDir: plans });
+    let project;
+    ({ repo, project } = await repoProject(t));
+    fs.writeFileSync(path.join(plans, 'a.md'), 'adopted\n');
+    const refused = () => {
+      for (const result of [
+        projects.appendPlanItem(project.id, 'todos', 'x'),
+        projects.setPlanItem(project.id, 'todos', 0, true),
+        projects.editPlanItem(project.id, 'todos', 0, 'x'),
+        projects.createProjectFile(project.id, 'plan.md'),
+        projects.adoptPlan(project.id, 'a.md'),
+        projects.saveNote(project.id, 'todos.md', 'x'),
+        projects.readNote(project.id, 'todos.md'),
+      ]) assert.match(result.error, /^Notes not found: /);
+      assert.match(projects.readProjectPlan(project.id).notesError, /^Notes not found: /);
+      const node = projects.buildProjectTree(false).projects.find(p => p.id === project.id);
+      assert.match(node.notesError, /^Notes not found: /);
+      // Memory is local: still there.
+      assert.equal(projects.createProjectFile(project.id, 'memory.md').ok, true);
+    };
+    rm(repo);
+    refused();
+    assert.ok(!fs.existsSync(repo));
+    // A leftover folder that is no repository any more.
+    fs.mkdirSync(repo);
+    refused();
+    assert.deepEqual(fs.readdirSync(repo), []);
+    // Cloned again: usable.
+    gitIn(repo, 'init', '-q');
+    assert.equal(projects.appendPlanItem(project.id, 'todos', 'back').ok, true);
+    // Detached behind our back (an older build, a repair): reported, not used.
+    t.db.deleteProjectFolder(project.id, repo);
+    assert.match(projects.appendPlanItem(project.id, 'todos', 'x').error, /not attached/);
+  } finally { rm(plans); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('deleting or finishing a project leaves the notes in the repository', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    projects.appendPlanItem(project.id, 'todos', 'keep me');
+    projects.updateProject(project.id, { status: 'done' });
+    assert.equal(projects.deleteProject(project.id).ok, true);
+    assert.match(fs.readFileSync(path.join(dir, 'todos.md'), 'utf8'), /keep me/);
+  } finally { if (repo) rm(repo); t.cleanup(); }
+});
+
+test('the watcher sees docs/switchboard appear, vanish and come back, and stops with the project', { skip: !haveGit && 'git not installed', timeout: 30000 }, async () => {
+  const t = setup();
+  const sessions = new Map([['s1', { _openedAt: 1 }]]);
+  let repo;
+  try {
+    projects.init({ db: t.db, log: { info() {}, error() {} }, buildProjectsFromCache: () => [], notePollMs: 50 });
+    const watch = watchPlans(sessions);
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    sessions.get('s1').projectId = project.id;
+    const links = () => t.db.listPlanLinks(project.id).map(l => l.itemText);
+    await settle(300);
+    assert.deepEqual(watch.events, [], 'absent notes are quiet');
+
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [ ] one\n');
+    await watch.next();
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] one\n');
+    await watch.next(() => links().length === 1);
+
+    // A checkout removes the folder, then brings it back.
+    rm(path.join(repo, 'docs'));
+    await watch.next();
+    await settle();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] one\n');
+    await watch.next();
+    await settle();
+    assert.deepEqual(links(), ['one'], 'a returning tick is not a new one');
+    fs.writeFileSync(path.join(dir, 'plan.md'), 'branch plan\n');
+    await watch.next();
+
+    projects.deleteProject(project.id);
+    await settle();
+    const seen = watch.events.length;
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] one\n- [x] two\n');
+    await settle();
+    assert.equal(watch.events.length, seen);
+  } finally { projects.stopPlanWatchers(); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('saving a repository note never overwrites what changed since it was loaded', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    const file = path.join(dir, 'todos.md');
+    const save = (content, loaded) => projects.saveNote(project.id, 'todos.md', content, loaded);
+    projects.createProjectFile(project.id, 'todos.md', 'a\r\nb\r\n');
+
+    // Line endings alone are not a change.
+    assert.deepEqual(save('mine\n', 'a\nb\n'), { ok: true });
+
+    fs.writeFileSync(file, 'theirs\n');
+    for (const loaded of ['mine\n', null, undefined]) {
+      const result = save('again\n', loaded);
+      assert.equal(result.code, 'NOTE_CONFLICT');
+      assert.equal(result.disk, 'theirs\n');
+      assert.equal(fs.readFileSync(file, 'utf8'), 'theirs\n');
+    }
+    // Agreed to overwrite: the text on disk comes back as `loaded`.
+    assert.deepEqual(save('again\n', 'theirs\n'), { ok: true });
+
+    // Removed by a checkout, docs folder included.
+    rm(path.join(repo, 'docs'));
+    const gone = save('back\n', 'again\n');
+    assert.equal(gone.code, 'NOTE_CONFLICT');
+    assert.equal(gone.disk, null);
+    assert.ok(!fs.existsSync(path.join(repo, 'docs')));
+    assert.deepEqual(save('back\n', null), { ok: true });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'back\n');
+  } finally { if (repo) rm(repo); t.cleanup(); }
+});
+
+test('the checkout holding the notes is recognised through a junction', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const parent = tmpDir('switchboard-link-');
+  let repo;
+  try {
+    repo = makeRepo();
+    const link = path.join(parent, 'link');
+    linkDir(repo, link);
+    const { project, error } = await projects.createProject({ name: 'Linked', folders: [{ path: link }], notesFolder: link });
+    assert.equal(error, undefined);
+    const refused = /holds this project's plan and todos/;
+    // Git names the checkout by its real path.
+    assert.match(projects.notesDetachError(project.id, repo, { removesCheckout: true }), refused);
+    assert.match(projects.notesDetachError(project.id, repo), refused);
+    assert.match(projects.notesDetachError(project.id, path.dirname(repo), { removesCheckout: true }), refused);
+    assert.equal(projects.notesDetachError(project.id, parent), null);
+
+    // The other way round: notes kept by the real path, the folder named through the link.
+    t.db.getProject(project.id).notesDir = path.join(repo, 'docs', 'switchboard');
+    assert.match(projects.notesDetachError(project.id, link, { removesCheckout: true }), refused);
+  } finally { rm(parent); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('ticks already in a note that appears are credited to no session', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    projects.init({ db: t.db, log: { info() {}, error() {} }, buildProjectsFromCache: () => [], notePollMs: 50 });
+    const watch = watchPlans(new Map([['s1', { projectId: project.id, _openedAt: 1 }]]));
+    const credited = () => t.db.listPlanLinks(project.id).map(l => l.itemText);
+    await settle(200);
+    // A checkout brings the notes, a colleague's ticks included.
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] done by a colleague\n');
+    await watch.next();
+    await settle();
+    assert.deepEqual(credited(), []);
+    // From there on, a new tick is the session's.
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] done by a colleague\n- [x] done here\n');
+    await watch.next(() => credited().length > 0);
+    assert.deepEqual(credited(), ['done here']);
+  } finally { projects.stopPlanWatchers(); if (repo) rm(repo); t.cleanup(); }
+});
+
+// --- instructions.md and the brief ---
+
+test('the brief of a project without notesDir is unchanged, to the character', async () => {
+  const t = setup();
+  const folder = tmpDir('switchboard-repo-frozen-');
+  try {
+    const { project } = await projects.createProject({ name: 'Frozen', folders: [{ path: folder }] });
+    const file = (name) => path.join(project.root, name);
+    const expected = `<!-- switchboard:managed -->
+<!-- Managed by Switchboard: this block is replaced on update. Put your own notes outside it. -->
+# Frozen
+Project folder: ${project.root}
+
+## Working rules
+- This folder is the project. Keep plans, notes and drafts here, not in the attached folders.
+- When the user asks for a plan, write it to ${file('plan.md')} in whatever form fits the work.
+- Whenever you write or change a plan, also keep ${file('plan-tracker.md')} up to date: one
+  "## Phase N: title" heading per phase, each with "- [ ]" checkbox items under it.
+  Tick an item when it is finished and the heading's own checkbox when the whole
+  phase is done. Switchboard reads this file to show progress.
+- Keep follow-ups and ideas in ${file('todos.md')} as "- [ ]" checkbox lines. When asked to
+  add a todo, append it there. Tick a todo when it is done. Work that is already
+  a phase or an item in the tracker does not belong in the todos as well.
+- Anything you want to remember across sessions goes in ${file('memory.md')}.
+- Read ${file('plan.md')}, ${file('plan-tracker.md')} or ${file('todos.md')} only when the user brings up the plan or
+  the todos. Not at the start of a session, and not again before each task.
+  What you have already read stays current until you change it.
+- These files may not exist yet. Create them when you first need them.
+
+## Attached folders
+These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The project folder holds shared plans, notes, drafts, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.
+- ${path.resolve(folder)}
+<!-- /switchboard:managed -->
+`;
+    assert.equal(fs.readFileSync(file('CLAUDE.md'), 'utf8'), expected);
+    assert.equal(fs.readFileSync(file('AGENTS.md'), 'utf8'), expected);
+    assert.deepEqual(fs.readdirSync(folder), []);
+  } finally { rm(folder); t.cleanup(); }
+});
+
+test('with notesDir the brief points at instructions.md without repeating its rules', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    for (const name of ['CLAUDE.md', 'AGENTS.md']) {
+      const brief = fs.readFileSync(path.join(project.root, name), 'utf8');
+      for (const file of ['plan.md', 'plan-tracker.md', 'todos.md', 'instructions.md']) assert.ok(brief.includes(path.join(dir, file)), file);
+      assert.ok(brief.includes(path.join(project.root, 'memory.md')));
+      assert.match(brief, /If it is missing, tell the user/);
+      assert.doesNotMatch(brief, /## Phase N|checkbox|Keep plans|shared plans/);
+      assert.match(brief, /Keep notes and drafts here/);
+    }
+  } finally { if (repo) rm(repo); t.cleanup(); }
+});
+
+test('instructions.md is only written on creation and on request, never by a sync', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const other = tmpDir('switchboard-other-');
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    const file = path.join(dir, 'instructions.md');
+    assert.equal(projects.agentInstructions(project.id).instructions.state, 'current');
+    fs.writeFileSync(file, 'our own rules\n');
+    const syncs = async () => {
+      await projects.syncAllProjectBriefs();
+      await projects.attachFolder(project.id, { path: other });
+      await projects.detachFolder(project.id, other);
+      projects.readProjectPlan(project.id);
+    };
+    await syncs();
+    assert.equal(fs.readFileSync(file, 'utf8'), 'our own rules\n');
+    rm(file);
+    await syncs();
+    assert.ok(!fs.existsSync(file), 'not recreated either');
+    assert.deepEqual(fs.readdirSync(repo).filter(n => /^(CLAUDE|AGENTS)\.md$/.test(n)), []);
+    assert.equal(projects.writeAgentInstructions(project.id, null).written, true);
+    const { reference } = projects.agentInstructions(project.id);
+    assert.deepEqual(projects.addInstructionsReference(project.id, reference.files).written, ['AGENTS.md', 'CLAUDE.md']);
+    assert.equal(projects.agentInstructions(project.id).reference.done, true);
+  } finally { rm(other); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('creating a project keeps an existing instructions.md, and reports one it cannot write', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const repo = makeRepo();
+  const blocked = makeRepo();
+  try {
+    const dir = path.join(repo, 'docs', 'switchboard');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'instructions.md'), 'from a colleague\n');
+    const kept = await projects.createProject({ name: 'Kept', folders: [{ path: repo }], notesFolder: repo });
+    assert.deepEqual(kept.errors, []);
+    assert.equal(fs.readFileSync(path.join(dir, 'instructions.md'), 'utf8'), 'from a colleague\n');
+
+    fs.mkdirSync(path.join(blocked, 'docs', 'switchboard', 'instructions.md'), { recursive: true });
+    const refused = await projects.createProject({ name: 'Blocked', folders: [{ path: blocked }], notesFolder: blocked });
+    assert.equal(refused.ok, true);
+    assert.equal(t.db.rows.projects.length, 2);
+    assert.match(refused.errors.join(), /instructions\.md: .*not a regular file/);
+  } finally { rm(repo); rm(blocked); t.cleanup(); }
 });

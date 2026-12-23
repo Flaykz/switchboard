@@ -504,6 +504,11 @@ ipcMain.handle('list-env-files', guarded((folderPath) => ({
 })));
 ipcMain.handle('save-project-brief', guarded((id, content) => projects.saveBrief(id, content)));
 ipcMain.handle('create-project-file', guarded((id, name, content) => projects.createProjectFile(id, name, content)));
+ipcMain.handle('read-project-note', guarded((id, name) => projects.readNote(id, name)));
+ipcMain.handle('save-project-note', guarded((id, name, content, loaded) => projects.saveNote(id, name, content, loaded)));
+ipcMain.handle('get-project-instructions', guarded((id) => projects.agentInstructions(id)));
+ipcMain.handle('write-project-instructions', guarded((id, seen) => projects.writeAgentInstructions(id, seen)));
+ipcMain.handle('add-instructions-reference', guarded((id, shown) => projects.addInstructionsReference(id, shown)));
 ipcMain.handle('add-project-files', guarded((id, sourcePaths) => projects.addProjectFiles(id, sourcePaths)));
 ipcMain.handle('list-recent-project-files', guarded((id) => projects.listRecentProjectFiles(id)));
 ipcMain.handle('get-project-plan', guarded((id) => projects.readProjectPlan(id)));
