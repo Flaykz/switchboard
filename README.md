@@ -4,9 +4,11 @@ Your command center for CLI coding sessions.
 
 Switchboard is a desktop app that puts every Claude Code and Codex session, across every project, in one window. Launch, resume, fork, and monitor sessions without juggling terminal tabs or digging through `~/.claude/projects` and `~/.codex/sessions` for that one conversation from last week.
 
+> This repository is [Flaykz/switchboard](https://github.com/Flaykz/switchboard), an unofficial fork of [doctly/switchboard](https://github.com/doctly/switchboard). Its main addition: a project can [keep its plan and todos in an attached repository](#keeping-the-plan-and-todos-in-a-repository), versioned with the code. It also quotes session prompts more safely, sanitizes rendered Markdown, and fixes tests and quoted hook commands on Windows. The releases linked here are doctly's and do not include these changes: [run the fork from source](#running-from-source).
+
 ![Switchboard](build/screenshot.png)
 
-**[Download the latest release](https://github.com/doctly/switchboard/releases/latest)** · **[Join the Slack community](https://join.slack.com/t/doctly-ai/shared_invite/zt-4948uf70i-_WeI229ehttWfvjWvGxl3Q)**
+**[Download the latest doctly release](https://github.com/doctly/switchboard/releases/latest)** · **[Join the Slack community](https://join.slack.com/t/doctly-ai/shared_invite/zt-4948uf70i-_WeI229ehttWfvjWvGxl3Q)**
 
 ## Contents
 
@@ -33,6 +35,8 @@ Grab the release for your platform from the [releases page](https://github.com/d
 On Arch the package is named **`switchboard-doctly`**. The app is still called Switchboard everywhere you see it. Uninstall with `sudo pacman -R switchboard-doctly`.
 
 Packaged builds check GitHub Releases for updates on launch and every 4 hours, download in the background, and show a toast when an update is ready. Restart to install immediately, or dismiss and it installs on next quit. To build from source instead, see [Development](#development).
+
+These packages come from doctly and do not include this fork's additions. A package you build from the fork still checks doctly's releases for updates, so a newer doctly release would replace it.
 
 ## Supported CLIs
 
@@ -153,7 +157,30 @@ Every project gets a real folder under `~/Switchboard/` (change it under **Proje
 | `todos.md` | Follow-ups and ideas |
 | `memory.md` | Anything worth remembering across sessions |
 
+The plan, its tracker and the todos can live [in an attached repository](#keeping-the-plan-and-todos-in-a-repository) instead.
+
 None of these is read at the start of a session, only when the plan or the todos come up. The brief also lists the attached folders and tells the agent to read each folder's own instructions before changing files there. Attaching or detaching a folder updates that list. The rest of the brief is yours to edit.
+
+### Keeping the plan and todos in a repository
+
+By default, a project's notes stay in its project folder, on your machine only. Under **Plan and todos**, you can instead pick a git repository attached to the project **As it is** (not on a worktree):
+
+| Where | Files |
+|---|---|
+| The repository, in `docs/switchboard/` | `plan.md`, `plan-tracker.md`, `todos.md`, and `instructions.md`, the rules an agent follows to maintain them |
+| The project folder, as before | `CLAUDE.md`, `AGENTS.md`, `memory.md` |
+
+Choose in the **New project** dialog, or later with **Change…** in the project's Settings. Notes already in `docs/switchboard/` are reused, not overwritten. Changing the folder copies and moves nothing: the project only points elsewhere, and asks you to confirm **Start empty** if there is no plan or todos there. An existing `instructions.md` is only replaced when you ask, from **Agent instructions** in Settings.
+
+Sessions started by Switchboard use the attached repository's notes by absolute path, even from a worktree. An agent started outside Switchboard from a clone does not find `instructions.md` by itself, so you can tick **Add a reference for agents** at creation, or use **Add reference…** in Settings. After a preview, this appends one line (in French) to the repository's `CLAUDE.md` or `AGENTS.md`, or both, creating them if neither exists:
+
+```
+Plan et todos du projet : lire et suivre @docs/switchboard/instructions.md
+```
+
+If the repository is moved, unmounted or no longer attached, the project shows **Notes not found** and **Locate notes…** rather than starting an empty plan. If `docs/switchboard/` is simply absent, for instance on another branch, Switchboard says so and asks before adding anything.
+
+Switchboard never commits or pushes these files: review and commit them yourself. Once pushed, they are visible to everyone with access to the repository, so keep secrets and paths from your own machine out of them.
 
 ### Where sessions start
 
@@ -166,7 +193,7 @@ The two CLIs handle this differently:
 
 ### Overview and working mode
 
-The Projects tab lists projects only. Selecting one opens its **Overview**: the plan's progress, open todos, the newest files in the project folder, attached folders, files you've dropped in, and one card per track with its latest sessions. A file opens in the **Files** tab, which browses the whole project folder in the same viewer.
+The Projects tab lists projects only. Selecting one opens its **Overview**: the plan's progress, open todos, the newest files in the project folder, attached folders, files you've dropped in, and one card per track with its latest sessions. A file opens in the **Files** tab, which browses the whole project folder in the same viewer. Notes kept in a repository are listed above the tree.
 
 Opening a session from there switches to working mode: a slim project strip on top, a session list beside the terminal, and the plan and todo counts at the foot of the list.
 
@@ -177,7 +204,7 @@ Opening a session from there switches to working mode: a slim project strip on t
 - **Ordering** — Projects and sessions are ordered by their last event: a new session started, a turn finished, or the CLI asked for something. Opening or resuming a session does not move it, so the list holds still under a click. A session that is still working does not move while its transcript grows, so two working sessions hold their places instead of leapfrogging.
 - **Archived** — Archived sessions sit in a closed "Archived" line at the foot of the list and under each track card. One click opens them, dimmed, in place.
 
-The project's **Settings** tab is a list of rows: the name, the start folder, folders, the worktree branch, and the tracks. Changes save as you make them. Folder rows show the branch each folder is on, read from git when the page opens, and "modified" when there are uncommitted changes.
+The project's **Settings** tab is a list of rows: the name, where the plan and todos are kept, the start folder, folders, the worktree branch, and the tracks. Changes save as you make them. Folder rows show the branch each folder is on, read from git when the page opens, and "modified" when there are uncommitted changes.
 
 ### Creating and organizing projects
 
@@ -204,7 +231,7 @@ Attaching a plain folder uses it where it is. Attaching a git repository asks ho
 - **As it is**, on whatever branch is checked out.
 - **With its own checkout** under the project folder at `repos/<name>`, on one branch shared by every worktree in the project, or one you name per repository.
 
-A worktree inherits the repository's `.vscode/tasks.json`. Switchboard keeps its generated `CLAUDE.md` and `AGENTS.md` in the project folder; it does not add instruction overrides or ignore rules to attached repositories. Marking a project done asks whether to keep its worktrees on disk (the default, so the project can be reopened as it was) or delete them. Branches stay.
+A worktree inherits the repository's `.vscode/tasks.json`. Switchboard keeps its generated `CLAUDE.md` and `AGENTS.md` in the project folder; it does not add instruction overrides or ignore rules to attached repositories (the one addition is the [reference line](#keeping-the-plan-and-todos-in-a-repository), if you ask for it). Marking a project done asks whether to keep its worktrees on disk (the default, so the project can be reopened as it was) or delete them. Branches stay.
 
 The project's **Git → Worktrees** view lists every worktree of the project's repositories, wherever it came from: made here, by `claude --worktree` (`.claude/worktrees`), by Codex, or by hand. An attached folder that is not a repository is searched a few levels down for the ones it holds. Each row shows the branch, the folder (the full path is in its tooltip), whether it is locked, missing, or has uncommitted changes, how far it is ahead of or behind its upstream, its last commit, and the sessions running in it. Filter the list or sort it by name or creation time.
 
