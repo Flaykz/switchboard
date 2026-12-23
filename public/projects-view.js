@@ -2830,7 +2830,7 @@ function renderSettings(project, body) {
 
 function renderNotesSettingsRow(project, value, stateEl) {
   let model = notesSettingsModel(project, notesAbsent(project));
-  value.innerHTML = `<span class="mono ws-path ws-path--clip" title="${escapeHtml(model.path)}">${escapeHtml(shortPathLabel(model.path))}</span>` +
+  value.innerHTML = `<span class="mono ws-path ws-path--clip" title="${escapeAttr(model.path)}">${escapeHtml(shortPathLabel(model.path))}</span>` +
     `<button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-notes-open">${PICONS.open(12)}<span>Open</span></button>` +
     `<button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-notes-change">Change…</button>`;
   stateEl.textContent = model.state;
@@ -2857,7 +2857,7 @@ function notesUnavailableHtml(error) {
 function notesFilesHtml(model) {
   return `<div class="ws-files-notes" id="ws-files-notes">
           <span class="ws-card-title">Plan and todos</span>
-          <div class="ws-files-notes-path mono" title="${escapeHtml(model.path)}">${escapeHtml(model.path)}</div>
+          <div class="ws-files-notes-path mono" title="${escapeAttr(model.path)}">${escapeHtml(model.path)}</div>
           ${model.unavailable ? notesUnavailableHtml(model.message)
     : (model.message ? `<div class="ws-card-text muted">${escapeHtml(model.message)}</div>` : '') +
       model.files.map(name => `<div class="ws-files-note"><span class="ws-file-name">${name}</span><button type="button" class="ws-ghost ws-ghost--sm" data-note="${name}">Open</button></div>`).join('')}

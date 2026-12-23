@@ -72,6 +72,7 @@ function loadPage(project, { realPanel = false } = {}) {
     fileKey: undefined,
     projectEditor: null,
     escapeHtml: (value) => value,
+    escapeAttr: (value) => value,
     PROJECT_OWN_FILES: [...NOTE_FILES],
     filesState: () => state,
     setProjectTab: (_p, tab) => calls.tabs.push(tab),
