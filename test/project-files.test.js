@@ -60,7 +60,14 @@ test('image, PDF and PowerPoint previews preserve bytes and HTML preserves edita
   }
 });
 
-test('media previews have a separate size limit and stay confined to the project', () => {
+// File symlinks need Developer Mode or elevation on Windows.
+function trySymlink(target, link) {
+  try { fs.symlinkSync(target, link); return true; }
+  catch (err) { if (err.code === 'EPERM') return false; throw err; }
+}
+const NO_SYMLINK = 'file symlinks need Developer Mode on Windows (EPERM); every other assertion ran';
+
+test('media previews have a separate size limit and stay confined to the project', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-project-files-'));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-outside-files-'));
   try {
@@ -71,10 +78,13 @@ test('media previews have a separate size limit and stay confined to the project
     assert.throws(() => readProjectFile(root, 'oversized.png'), /too large/);
     assert.equal(listProjectDirectory(root).find(entry => entry.name === 'oversized.png').viewable, false);
     fs.writeFileSync(path.join(outside, 'private.pdf'), '%PDF');
-    fs.symlinkSync(path.join(outside, 'private.pdf'), path.join(root, 'escape.pdf'));
-    assert.throws(() => readProjectFile(root, 'escape.pdf'), /outside/);
+    fs.symlinkSync(outside, path.join(root, 'escape-dir'), 'junction');
+    assert.throws(() => readProjectFile(root, 'escape-dir/private.pdf'), /outside/);
+    const linked = trySymlink(path.join(outside, 'private.pdf'), path.join(root, 'escape.pdf'));
+    if (linked) assert.throws(() => readProjectFile(root, 'escape.pdf'), /outside/);
     assert.throws(() => readProjectFile(root, '../private.pdf'), /outside/);
     assert.throws(() => readProjectFile(root, '.'), /cannot be previewed/);
+    if (!linked) t.skip(NO_SYMLINK);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
@@ -153,10 +163,13 @@ test('project-scoped OS opening rechecks containment including symlink targets',
   fs.mkdirSync(project);
   const outside = path.join(root, 'outside.docx');
   fs.writeFileSync(outside, 'document');
-  fs.symlinkSync(outside, path.join(project, 'escape.docx'));
+  fs.symlinkSync(root, path.join(project, 'escape-dir'), 'junction');
+  const linked = trySymlink(outside, path.join(project, 'escape.docx'));
   const calls = [];
   const shell = { openPath: async file => { calls.push(file); return ''; } };
   await assert.rejects(openFileExternally(outside, project, shell), /outside/);
-  await assert.rejects(openFileExternally(path.join(project, 'escape.docx'), project, shell), /outside/);
+  await assert.rejects(openFileExternally(path.join(project, 'escape-dir', 'outside.docx'), project, shell), /outside/);
+  if (linked) await assert.rejects(openFileExternally(path.join(project, 'escape.docx'), project, shell), /outside/);
   assert.deepEqual(calls, []);
+  if (!linked) t.skip(NO_SYMLINK);
 });

@@ -5,6 +5,12 @@ const {
   MAX_TIMEOUT_MS, projectSnoozed, projectWokeAt, nextWakeDelayMs, resolveSnoozePresets, snoozeWakeDescription, toLocalInputValue,
 } = require('../public/snooze');
 
+// The expectations below are en-US; the product follows the user's locale.
+for (const name of ['toLocaleTimeString', 'toLocaleDateString']) {
+  const original = Date.prototype[name];
+  Date.prototype[name] = function (locales, options) { return original.call(this, locales ?? 'en-US', options); };
+}
+
 const NOW = Date.parse('2026-09-08T12:00:00.000Z');
 const FUTURE = '2026-09-09T09:00:00.000Z';
 const PAST = '2026-09-08T10:00:00.000Z';

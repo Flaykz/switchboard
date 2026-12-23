@@ -7,6 +7,11 @@ const { spawnSync } = require('child_process');
 
 const projects = require('../projects');
 
+// Keep the machine's git config (autocrlf, tag and commit signing) out of the
+// throwaway repositories.
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+
 const haveGit = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
 
 // An in-memory stand-in for the project tables in db.js. Same function names,
@@ -728,7 +733,7 @@ test('listRecentProjectFiles: newest added first, without the briefs, repos, hid
       'repos/app/src/index.js', '.hidden/secret.md', '.env', 'node_modules/pkg/index.js', 'deep/a/b/c/d/e/f/too-deep.md']) {
       await write(rel);
     }
-    fs.symlinkSync(path.join(root, 'notes'), path.join(root, 'linked-notes'));
+    fs.symlinkSync(path.join(root, 'notes'), path.join(root, 'linked-notes'), 'junction');
     fs.rmSync(path.join(root, 'CLAUDE.md'));
     await write('CLAUDE.md');
     await write('six.md');
@@ -1028,7 +1033,14 @@ test('copyEnvFiles copies only the named files, never overwrites, ignores names 
   } finally { rm(source); rm(target); }
 });
 
-test('recursive env discovery and copying preserve paths and skip hidden directories, dependencies and symlinks', () => {
+// File symlinks need Developer Mode or elevation on Windows.
+function trySymlink(target, link) {
+  try { fs.symlinkSync(target, link); return true; }
+  catch (err) { if (err.code === 'EPERM') return false; throw err; }
+}
+const NO_SYMLINK = 'file symlinks need Developer Mode on Windows (EPERM); every other assertion ran';
+
+test('recursive env discovery and copying preserve paths and skip hidden directories, dependencies and symlinks', tc => {
   const t = setup();
   const source = tmpDir('switchboard-env-src-');
   const target = tmpDir('switchboard-env-dst-');
@@ -1041,8 +1053,8 @@ test('recursive env discovery and copying preserve paths and skip hidden directo
       fs.writeFileSync(path.join(source, name), 'A=1\n');
     }
     fs.writeFileSync(path.join(outside, '.env'), 'KEEP=me\n');
-    fs.symlinkSync(outside, path.join(source, 'linked'), 'dir');
-    fs.symlinkSync(path.join(outside, '.env'), path.join(source, '.env.link'));
+    fs.symlinkSync(outside, path.join(source, 'linked'), 'junction');
+    const linked = trySymlink(path.join(outside, '.env'), path.join(source, '.env.link'));
     assert.deepEqual(projects.listEnvFiles(source), [nested, sample]);
     assert.deepEqual(projects.defaultEnvSelection(source), [nested]);
     const hiddenEnv = path.join('.claude', 'worktrees', 'feature', 'backend', '.env');
@@ -1054,10 +1066,11 @@ test('recursive env discovery and copying preserve paths and skip hidden directo
     assert.deepEqual(projects.copyEnvFiles(source, target, [nested]), { copied: [], skipped: [nested] });
 
     fs.rmSync(path.join(target, 'apps'), { recursive: true });
-    fs.symlinkSync(outside, path.join(target, 'apps'), 'dir');
+    fs.symlinkSync(outside, path.join(target, 'apps'), 'junction');
     assert.deepEqual(projects.copyEnvFiles(source, target, [nested]), { copied: [], skipped: [nested] });
     assert.equal(fs.existsSync(path.join(outside, 'web')), false);
     assert.equal(fs.readFileSync(path.join(outside, '.env'), 'utf8'), 'KEEP=me\n');
+    if (!linked) tc.skip(NO_SYMLINK);
   } finally { rm(source); rm(target); rm(outside); t.cleanup(); }
 });
 

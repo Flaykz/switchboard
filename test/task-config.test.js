@@ -92,7 +92,7 @@ test('normalizes npm tasks and task arguments', () => {
   }));
 
   assert.equal(task.type, 'npm');
-  assert.equal(task.executable, 'npm');
+  assert.equal(task.executable, process.platform === 'win32' ? 'npm.cmd' : 'npm');
   assert.deepEqual(task.args, ['run', 'dev', '--', '--port', '3000']);
 });
 
@@ -195,7 +195,7 @@ test('worktrees inherit the parent tasks file when they do not define one', () =
   assert.deepEqual(source, {
     filePath: parentTasks,
     inherited: true,
-    parentPath: '/repo',
+    parentPath: path.normalize('/repo'),
   });
 });
 

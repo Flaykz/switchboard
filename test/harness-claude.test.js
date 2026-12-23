@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('path');
 
 const claude = require('../harnesses/claude');
 const { getHarness, DEFAULT_HARNESS, availableHarnesses } = require('../harnesses');
@@ -108,7 +109,7 @@ test('transcriptPath prefers a stored sessionFile over reconstructing one', () =
     '/stored/x.jsonl'
   );
   assert.ok(
-    claude.transcriptPath({ sessionId: 'a', folder: 'f' }).endsWith('/f/a.jsonl')
+    claude.transcriptPath({ sessionId: 'a', folder: 'f' }).endsWith(path.join('f', 'a.jsonl'))
   );
 });
 

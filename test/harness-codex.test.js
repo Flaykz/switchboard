@@ -199,7 +199,7 @@ test('CODEX_HOME relocates the sessions root', () => {
   const prev = process.env.CODEX_HOME;
   try {
     process.env.CODEX_HOME = '/tmp/elsewhere';
-    assert.equal(codex.sessionsRoot(), path.join('/tmp/elsewhere', 'sessions'));
+    assert.equal(codex.sessionsRoot(), path.resolve('/tmp/elsewhere', 'sessions'));
   } finally {
     if (prev === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prev;
   }

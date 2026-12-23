@@ -117,7 +117,8 @@ function fakeTargetElement(attrs, href) {
 // === Pure helpers: git-graph-render.js ===
 
 test('gitGraphFormatDate covers all five date-format variants', () => {
-  const iso = '2019-03-24T21:34:00Z';
+  // Built from local time so the expected day holds in every timezone.
+  const iso = new Date(2019, 2, 24, 21, 34).toISOString();
   assert.match(render.gitGraphFormatDate(iso, 'date-time'), /24 Mar 2019 \d{2}:\d{2}/);
   assert.equal(render.gitGraphFormatDate(iso, 'date-only'), '24 Mar 2019');
   assert.match(render.gitGraphFormatDate(iso, 'iso'), /^2019-03-24 \d{2}:\d{2}$/);

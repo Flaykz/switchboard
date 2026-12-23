@@ -570,7 +570,9 @@ function runUserCommand(command, cwd, extraEnv = {}, { timeoutMs = HOOK_TIMEOUT_
   return new Promise((resolve) => {
     const isWindows = process.platform === 'win32';
     const file = isWindows ? (process.env.ComSpec || 'cmd.exe') : (process.env.SHELL || '/bin/sh');
-    const args = isWindows ? ['/d', '/s', '/c', command] : ['-lc', command];
+    // With /s, cmd drops the first and last quote of the line, so wrap the
+    // command or one that starts with a quoted program path would break.
+    const args = isWindows ? ['/d', '/s', '/c', `"${command}"`] : ['-lc', command];
     let output = '';
     let timedOut = false;
     let settled = false;

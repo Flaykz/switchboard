@@ -14,6 +14,8 @@ const git = require('../git');
 const haveGit = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
 const skip = !haveGit && 'git not installed';
 const quiet = { info() {}, error() {} };
+const win = process.platform === 'win32';
+const branchVar = win ? '%SWITCHBOARD_BRANCH%' : '"$SWITCHBOARD_BRANCH"';
 
 // The project tables and settings, in memory (db.js needs Electron's ABI).
 function makeFakeDb(projectsRoot) {
@@ -253,20 +255,20 @@ test('remove asks first for local changes, runs the pre-remove command, and can 
     const wt = made.worktree.path;
     commitIn(wt, 'work.txt', 'work\n');
     fs.writeFileSync(path.join(wt, 'unsaved.txt'), 'unsaved\n');
-    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo "$SWITCHBOARD_BRANCH" >> "${marker}"` });
+    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo ${branchVar}>> "${marker}"` });
 
     const refused = await worktrees.removeWorktree(t.projectId, wt);
     assert.equal(refused.dirty, true);
     assert.ok(!fs.existsSync(marker), 'nothing ran before asking');
 
-    worktrees.setSettings(t.projectId, { preRemoveCmd: 'echo teardown failed >&2; exit 3' });
+    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo teardown failed >&2 ${win ? '&' : ';'} exit 3` });
     const failed = await worktrees.removeWorktree(t.projectId, wt, { force: true });
     assert.equal(failed.hookFailed, true);
     assert.match(failed.error, /exited with code 3/);
     assert.match(failed.output, /teardown failed/);
     assert.ok(fs.existsSync(wt), 'kept when the command fails');
 
-    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo "$SWITCHBOARD_BRANCH" >> "${marker}"` });
+    worktrees.setSettings(t.projectId, { preRemoveCmd: `echo ${branchVar}>> "${marker}"` });
     const removed = await worktrees.removeWorktree(t.projectId, wt, { force: true, deleteBranch: true });
     assert.equal(removed.ok, true, removed.error);
     assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'wip');
@@ -391,11 +393,16 @@ test('runPostCreate runs the command in the worktree with its branch in the envi
   try {
     const made = await worktrees.createWorktree(t.projectId, { repoPath: t.app, mode: 'new', branch: 'setup' });
     assert.equal((await worktrees.runPostCreate(t.projectId, made.worktree.path)).skipped, true);
-    worktrees.setSettings(t.projectId, { postCreateCmd: 'printf "%s" "$SWITCHBOARD_BRANCH" > .setup && echo ready' });
+    const writeBranch = win ? 'echo %SWITCHBOARD_BRANCH%> .setup' : 'printf "%s" "$SWITCHBOARD_BRANCH" > .setup';
+    worktrees.setSettings(t.projectId, { postCreateCmd: `${writeBranch} && echo ready` });
     const ran = await worktrees.runPostCreate(t.projectId, made.worktree.path);
     assert.equal(ran.ok, true, ran.error);
     assert.equal(ran.output, 'ready');
-    assert.equal(fs.readFileSync(path.join(made.worktree.path, '.setup'), 'utf8'), 'setup');
+    assert.equal(fs.readFileSync(path.join(made.worktree.path, '.setup'), 'utf8').trim(), 'setup');
+
+    // A command that starts with a quoted program path, spaces and all.
+    worktrees.setSettings(t.projectId, { postCreateCmd: `"${process.execPath}" -e "console.log('quoted')"` });
+    assert.equal((await worktrees.runPostCreate(t.projectId, made.worktree.path)).output, 'quoted');
     worktrees.setSettings(t.projectId, { postCreateCmd: 'exit 7' });
     assert.match((await worktrees.runPostCreate(t.projectId, made.worktree.path)).error, /exited with code 7/);
   } finally {
@@ -498,7 +505,14 @@ test('a symlinked attached folder is matched to git\'s real path', { skip: (skip
   }
 });
 
-test('copying: ignores apply inside a folder copied whole, and links are copied as links', () => {
+// File symlinks need Developer Mode or elevation on Windows.
+function trySymlink(target, link) {
+  try { fs.symlinkSync(target, link); return true; }
+  catch (err) { if (err.code === 'EPERM') return false; throw err; }
+}
+const NO_SYMLINK = 'file symlinks need Developer Mode on Windows (EPERM); every other assertion ran';
+
+test('copying: ignores apply inside a folder copied whole, and links are copied as links', t => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-copy-')));
   try {
     const source = path.join(base, 'src');
@@ -508,12 +522,13 @@ test('copying: ignores apply inside a folder copied whole, and links are copied 
     fs.writeFileSync(path.join(source, 'config', 'app.json'), '{}');
     fs.writeFileSync(path.join(source, 'config', 'secret.key'), 'no');
     fs.writeFileSync(path.join(base, 'shared.env'), 'X=1');
-    fs.symlinkSync(path.join(base, 'shared.env'), path.join(source, '.env'));
+    const linked = trySymlink(path.join(base, 'shared.env'), path.join(source, '.env'));
     const result = worktrees.copyMatchingFiles(source, target, ['config', '.env'], ['config/secret.key']);
-    assert.deepEqual(result.copied, ['.env', 'config']);
+    assert.deepEqual(result.copied, linked ? ['.env', 'config'] : ['config']);
     assert.ok(fs.existsSync(path.join(target, 'config', 'app.json')));
     assert.ok(!fs.existsSync(path.join(target, 'config', 'secret.key')), 'ignored inside the copied folder');
-    assert.equal(fs.readlinkSync(path.join(target, '.env')), path.join(base, 'shared.env'), 'the link itself, not its target');
+    if (linked) assert.equal(fs.readlinkSync(path.join(target, '.env')), path.join(base, 'shared.env'), 'the link itself, not its target');
+    else t.skip(NO_SYMLINK);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
