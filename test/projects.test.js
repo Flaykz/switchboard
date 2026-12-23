@@ -1482,3 +1482,53 @@ test('projectGitGraphCommitDetail/CompareDetail/FileAtRevision/FileDiffBetween a
     t.cleanup();
   }
 });
+
+test('projects are separate by default and expose storage and notesDir to the page', async () => {
+  const t = setup();
+  try {
+    const { project } = await projects.createProject({ name: 'Plain', storage: 'repo', notesDir: 'docs' });
+    assert.equal(project.storage, 'separate', 'no API creates a repo project yet');
+    assert.equal(project.notesDir, null);
+
+    Object.assign(t.db.rows.projects[0], { storage: 'repo', notesDir: 'docs/switchboard' });
+    const node = projects.updateProject(project.id, { name: 'Renamed' }).project;
+    assert.equal(node.storage, 'repo');
+    assert.equal(node.notesDir, 'docs/switchboard');
+  } finally { t.cleanup(); }
+});
+
+test('a repo project reads, writes and watches its notes in notesDir', { timeout: 10000 }, async () => {
+  const t = setup();
+  const sessions = new Map([['s1', { projectId: null, _openedAt: 1 }]]);
+  try {
+    const { project } = await projects.createProject({ name: 'In repo' });
+    Object.assign(t.db.rows.projects[0], { storage: 'repo', notesDir: 'docs/switchboard' });
+    const dir = path.join(project.root, 'docs', 'switchboard');
+    fs.mkdirSync(dir, { recursive: true });
+    sessions.get('s1').projectId = project.id;
+
+    assert.equal(projects.createProjectFile(project.id, 'memory.md').filePath, path.join(dir, 'memory.md'));
+    assert.deepEqual(projects.appendPlanItem(project.id, 'todos', 'first'), { ok: true });
+    const plan = projects.readProjectPlan(project.id);
+    assert.equal(plan.todosPath, path.join(dir, 'todos.md'));
+    assert.equal(plan.trackerPath, path.join(dir, 'plan-tracker.md'));
+    assert.equal(plan.planPath, path.join(dir, 'plan.md'));
+    assert.equal(plan.todos[0].text, 'first');
+    assert.equal(projects.editPlanItem(project.id, 'todos', plan.todos[0].line, 'second').ok, true);
+
+    await projects.syncProjectBrief(project.id);
+    const brief = fs.readFileSync(path.join(project.root, 'CLAUDE.md'), 'utf8');
+    assert.ok(brief.includes(path.join(dir, 'plan.md')), 'the brief points into notesDir');
+
+    let changed;
+    const seen = new Promise(resolve => { changed = resolve; });
+    projects.initPlanWatch({ activeSessions: sessions, send: (channel) => changed(channel) });
+    fs.writeFileSync(path.join(dir, 'todos.md'), '- [x] second\n');
+    assert.equal(await seen, 'project-plan-changed');
+    assert.deepEqual(t.db.listPlanLinks(project.id).map(l => [l.itemText, l.sessionId]), [['second', 's1']]);
+
+    assert.equal(projects.setPlanItem(project.id, 'todos', 0, false).ok, true);
+    assert.equal(fs.readFileSync(path.join(dir, 'todos.md'), 'utf8'), '- [ ] second\n');
+    for (const name of ['plan.md', 'todos.md', 'memory.md']) assert.ok(!fs.existsSync(path.join(project.root, name)), name);
+  } finally { projects.stopPlanWatchers(); t.cleanup(); }
+});

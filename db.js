@@ -211,7 +211,9 @@ db.exec(`
     sharedBranch INTEGER NOT NULL DEFAULT 1,
     branchName TEXT,
     created TEXT NOT NULL,
-    modified TEXT NOT NULL
+    modified TEXT NOT NULL,
+    storage TEXT NOT NULL DEFAULT 'separate',
+    notesDir TEXT
   )
 `);
 db.exec(`
@@ -307,6 +309,10 @@ db.exec(`
   // counts, so the renderer decides from the timestamp alone.
   if (!cols.has('snoozedUntil')) db.exec('ALTER TABLE projects ADD COLUMN snoozedUntil TEXT');
   if (!cols.has('snoozedAt')) db.exec('ALTER TABLE projects ADD COLUMN snoozedAt TEXT');
+  // Where the plan, todos and memory live: 'separate' (in the project folder)
+  // or 'repo' (in notesDir, relative to root). Both are fixed at creation.
+  if (!cols.has('storage')) db.exec("ALTER TABLE projects ADD COLUMN storage TEXT NOT NULL DEFAULT 'separate'");
+  if (!cols.has('notesDir')) db.exec('ALTER TABLE projects ADD COLUMN notesDir TEXT');
 }
 // Which session started or finished a plan phase or a todo. Items are matched
 // by their text, not their line, so editing the file above an item does not
@@ -438,8 +444,8 @@ const stmts = {
   projectGet: db.prepare('SELECT * FROM projects WHERE id = ?'),
   projectGetBySlug: db.prepare('SELECT * FROM projects WHERE slug = ?'),
   projectInsert: db.prepare(`
-    INSERT INTO projects (id, name, slug, root, status, sharedBranch, branchName, created, modified)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO projects (id, name, slug, root, status, sharedBranch, branchName, created, modified, storage, notesDir)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `),
   projectDelete: db.prepare('DELETE FROM projects WHERE id = ?'),
   projectFoldersList: db.prepare('SELECT * FROM project_folders WHERE projectId = ? ORDER BY sortOrder, path'),
@@ -700,7 +706,8 @@ function insertProject(row) {
   stmts.projectInsert.run(
     row.id, row.name, row.slug, row.root,
     row.status || 'active', row.sharedBranch === false ? 0 : 1, row.branchName || null,
-    row.created, row.modified
+    row.created, row.modified,
+    row.storage || 'separate', row.notesDir || null
   );
 }
 

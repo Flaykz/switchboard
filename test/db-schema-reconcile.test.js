@@ -378,6 +378,7 @@ test('projects tables and session_meta columns are added to an older database', 
     for (const t of PROJECT_TABLES) assert.ok(state.tables.includes(t), `${t} table created`);
     assert.ok(state.metaCols.includes('projectId') && state.metaCols.includes('trackId'));
     assert.ok(state.projectCols.includes('defaultCwd'), 'defaultCwd added to an existing projects table');
+    assert.ok(state.projectCols.includes('storage') && state.projectCols.includes('notesDir'), 'storage columns added');
 
     const after = JSON.parse(runInElectronNode(`
       const db = require(${JSON.stringify(path.join(APP_DIR, 'db.js'))});
@@ -396,6 +397,41 @@ test('projects tables and session_meta columns are added to an older database', 
     assert.equal(after.s2.projectId, null, 'move clears the temporary id');
     assert.equal(after.s4.projectId, 'p1');
     assert.equal(after.s4.trackId, 't1');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('projects keep storage and notesDir, defaulting existing and new rows to separate', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-db-storage-'));
+  try {
+    const seed = runInElectronNode(`
+      const Database = require('better-sqlite3');
+      const db = new Database(require('path').join(process.env.SWITCHBOARD_DATA_DIR, 'switchboard.db'));
+      db.exec(\`CREATE TABLE projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, root TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active', sharedBranch INTEGER NOT NULL DEFAULT 1,
+        branchName TEXT, created TEXT NOT NULL, modified TEXT NOT NULL
+      )\`);
+      db.prepare("INSERT INTO projects (id, name, slug, root, created, modified) VALUES ('old', 'O', 'o', '/tmp/o', 'a', 'a')").run();
+    `, dir);
+    assert.equal(seed.status, 0, seed.stderr);
+
+    const r = runInElectronNode(`
+      const db = require('./db');
+      const row = (id) => ({ id, name: id, slug: id, root: '/tmp/' + id, created: 'b', modified: 'b' });
+      db.insertProject(row('plain'));
+      db.insertProject({ ...row('inrepo'), storage: 'repo', notesDir: 'docs/switchboard' });
+      db.updateProject('inrepo', { storage: 'separate', notesDir: 'elsewhere', name: 'renamed' });
+      const pick = (id) => { const p = db.getProject(id); return [p.storage, p.notesDir, p.name]; };
+      console.log(JSON.stringify({ old: pick('old'), plain: pick('plain'), inrepo: pick('inrepo') }));
+    `, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout.trim().split('\n').pop()), {
+      old: ['separate', null, 'O'],
+      plain: ['separate', null, 'plain'],
+      inrepo: ['repo', 'docs/switchboard', 'renamed'],
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

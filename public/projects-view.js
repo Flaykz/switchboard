@@ -1489,7 +1489,7 @@ async function loadProjectFiles(project, { force = false } = {}) {
     const cached = projectsUi.files.get(key);
     if (!force && cached && Date.now() - cached.at < 5000) return;
     let content = '';
-    try { content = await window.api.readMemory(project.root + '/' + name); } catch {}
+    try { content = await window.api.readMemory(notesPath(project, name)); } catch {}
     projectsUi.files.set(key, { content: typeof content === 'string' ? content : '', at: Date.now() });
   }));
 }
@@ -1555,11 +1555,16 @@ async function appendTodo(project, text) {
 
 /** Open one of the project's own files on the Files tab, in the page's editor. */
 function openProjectFileInEditor(project, name) {
+  openProjectPathInEditor(project, noteRelativePath(project, name));
+}
+
+/** The same, for a path already relative to the project folder. */
+function openProjectPathInEditor(project, rel) {
   const state = filesState(project);
-  state.selected = name;
+  state.selected = rel;
   // A nested file only has a row in the tree once its folders are open.
-  const sep = name.includes('/') ? '/' : '\\';
-  const parts = name.split(sep);
+  const sep = rel.includes('/') ? '/' : '\\';
+  const parts = rel.split(sep);
   for (let i = 1; i < parts.length; i++) state.expanded.add(parts.slice(0, i).join(sep));
   setProjectTab(project, 'files');
   if (!projectViewer || projectViewer.style.display === 'none') showProjectOverview();
@@ -2004,8 +2009,10 @@ async function saveProjectEditorFile(filePath, content) {
     ed.panel.open(`${project.name} · ${ed.rel}`, filePath, result.content);
   }
   const saved = isBriefFile(ed.rel) && typeof result.content === 'string' ? result.content : content;
-  if (['CLAUDE.md', 'plan.md', 'plan-tracker.md', 'todos.md'].includes(ed.rel)) {
-    projectsUi.files.set(fileKey(project, ed.rel), { content: saved, at: Date.now() });
+  // The cache is keyed by file name; the editor holds a path.
+  const name = ['CLAUDE.md', 'plan.md', 'plan-tracker.md', 'todos.md'].find(n => noteRelativePath(project, n) === ed.rel);
+  if (name) {
+    projectsUi.files.set(fileKey(project, name), { content: saved, at: Date.now() });
     renderPlanMeta(project);
   }
   return { ok: true };
@@ -2029,8 +2036,9 @@ async function openFileInProjectEditor(project, rel, { allowExternal = false } =
   try { result = await window.api.readProjectFile(project.root, rel); } catch (err) { result = { ok: false, error: err.message }; }
   // The project's own files are not made up front; opening one to write it
   // is the moment it comes into being.
-  if (!result?.ok && PROJECT_OWN_FILES.includes(rel)) {
-    const created = await window.api.createProjectFile(project.id, rel);
+  const ownName = PROJECT_OWN_FILES.find(n => noteRelativePath(project, n) === rel);
+  if (!result?.ok && ownName) {
+    const created = await window.api.createProjectFile(project.id, ownName);
     if (created?.ok) {
       try { result = await window.api.readProjectFile(project.root, rel); } catch (err) { result = { ok: false, error: err.message }; }
       filesState(project).cache.clear();
@@ -2079,7 +2087,7 @@ async function applyProjectFileAction(change) {
     state.expanded = new Set([...state.expanded].map(rel => remapFileActionRelative(project.root, rel, change)).filter(Boolean));
     for (const key of projectsUi.files.keys()) {
       if (!key.startsWith(projectId + ':')) continue;
-      const rel = key.slice(projectId.length + 1);
+      const rel = noteRelativePath(project, key.slice(projectId.length + 1));
       if (remapFileActionRelative(project.root, rel, change) !== rel) projectsUi.files.delete(key);
     }
   }
@@ -2317,7 +2325,7 @@ function bindRecentFilesCard(project, side) {
   if (!list) return;
   side.querySelector('#ws-recent-files-all').onclick = () => { setProjectTab(project, 'files'); renderOverview(); };
   const bindRows = () => list.querySelectorAll('.ws-recent-file').forEach(row => {
-    row.onclick = () => openProjectFileInEditor(project, row.dataset.rel);
+    row.onclick = () => openProjectPathInEditor(project, row.dataset.rel);
   });
   bindRows();
   loadRecentFiles(project).then(() => {
@@ -2404,7 +2412,7 @@ function renderSideCards(project, side) {
       e.stopPropagation();
       const item = open.find(t => t.line === Number(btn.dataset.line));
       if (!item) return;
-      const todosPath = project.root + '/todos.md';
+      const todosPath = notesPath(project, 'todos.md');
       showStartItemMenu(project, 'todos', item.text, todoPrompt({ todosPath }, item), btn);
     };
   });

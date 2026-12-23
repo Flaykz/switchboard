@@ -23,6 +23,7 @@ const crypto = require('crypto');
 const git = require('./git');
 const gitGraphService = require('./git-graph-service');
 const planParser = require('./public/plan-parser');
+const { NOTE_FILES, noteRelativePath } = require('./public/notes-path');
 const sessionConfig = require('./public/session-config');
 
 const DEFAULT_ROOT_NAME = 'Switchboard';
@@ -122,16 +123,21 @@ function foldersSection(folderPaths) {
 // parsed. Neither is read at the start of a session; the rules say to open
 // them only when the user brings the plan or the todos up. None of these
 // files is created up front: the agent makes them when it first needs them.
-const PROJECT_FILES = ['plan.md', 'plan-tracker.md', 'todos.md', 'memory.md'];
+const PROJECT_FILES = NOTE_FILES;
+
+/** The one place main resolves a note file (plan, tracker, todos, memory). */
+function notesPath(project, name) {
+  return path.join(project.root, noteRelativePath(project, name));
+}
 
 /** The one block Switchboard owns: title, folder, rules, attached folders. */
-function managedBlock(name, root, folderPaths = []) {
+function managedBlock(name, root, folderPaths = [], { storage, notesDir } = {}) {
   return `${MANAGED_START}
 ${MANAGED_NOTE}
 # ${name}
 Project folder: ${root}
 
-${briefRules(root)}
+${briefRules({ root, storage, notesDir })}
 ${foldersSection(folderPaths)}${MANAGED_END}
 `;
 }
@@ -145,11 +151,11 @@ function defaultBrief(name, root, folderPaths = [], header = null) {
   return header ? `${block}\n${header}` : block;
 }
 
-function briefRules(root) {
-  const plan = path.join(root, 'plan.md');
-  const tracker = path.join(root, 'plan-tracker.md');
-  const todos = path.join(root, 'todos.md');
-  const memory = path.join(root, 'memory.md');
+function briefRules(project) {
+  const plan = notesPath(project, 'plan.md');
+  const tracker = notesPath(project, 'plan-tracker.md');
+  const todos = notesPath(project, 'todos.md');
+  const memory = notesPath(project, 'memory.md');
   return `## Working rules
 - This folder is the project. Keep plans, notes and drafts here, not in the attached folders.
 - When the user asks for a plan, write it to ${plan} in whatever form fits the work.
@@ -293,7 +299,7 @@ function createProjectFile(projectId, name, content) {
   const project = db.getProject(projectId);
   if (!project) return { error: 'Project not found' };
   if (!PROJECT_FILES.includes(name)) return { error: `Not a project file: ${name}` };
-  const filePath = path.join(project.root, name);
+  const filePath = notesPath(project, name);
   if (fs.existsSync(filePath)) return { ok: true, filePath, created: false };
   const label = name.replace(/\.md$/, '').replace(/-/g, ' ');
   const text = typeof content === 'string' ? content : `# ${project.name} ${label}\n\n`;
@@ -468,7 +474,7 @@ async function syncProjectBrief(projectId) {
   const project = db.getProject(projectId);
   if (!project) return;
   const folders = db.listProjectFolders(projectId);
-  const block = managedBlock(project.name, project.root, folders.map(f => f.path));
+  const block = managedBlock(project.name, project.root, folders.map(f => f.path), project);
   for (const file of BRIEF_FILES) {
     try { syncBriefFile(path.join(project.root, file), block); } catch (err) {
       log.error?.(`[projects] could not update ${file} in ${project.root}`, err);
@@ -592,6 +598,8 @@ function projectNode(row, folderRows = [], trackRows = [], scheduleRows = []) {
     sharedBranch: row.sharedBranch === undefined ? true : !!row.sharedBranch,
     branchName: row.branchName || null,
     defaultCwd: row.defaultCwd || null,
+    storage: row.storage || 'separate',
+    notesDir: row.notesDir || null,
     snoozedUntil: row.snoozedUntil || null,
     snoozedAt: row.snoozedAt || null,
     created: row.created, modified: row.modified,
@@ -1610,9 +1618,9 @@ function hasBody(content) {
 function readProjectPlan(projectId) {
   const project = db.getProject(projectId);
   if (!project) return { error: 'Project not found' };
-  const planPath = path.join(project.root, 'plan.md');
-  const trackerPath = path.join(project.root, TRACKER_FILE);
-  const todosPath = path.join(project.root, TODOS_FILE);
+  const planPath = notesPath(project, 'plan.md');
+  const trackerPath = notesPath(project, TRACKER_FILE);
+  const todosPath = notesPath(project, TODOS_FILE);
   const trackerText = readTextOrEmpty(trackerPath);
   const todosText = readTextOrEmpty(todosPath);
   return {
@@ -1633,7 +1641,7 @@ function setPlanItem(projectId, kind, lineNo, done) {
   if (!project) return { error: 'Project not found' };
   const name = PLAN_FILE_BY_KIND[kind];
   if (!name) return { error: `Unknown file: ${kind}` };
-  const filePath = path.join(project.root, name);
+  const filePath = notesPath(project, name);
   if (!fs.existsSync(filePath)) return { error: `${name} does not exist yet` };
   const result = planParser.toggleLine(fs.readFileSync(filePath, 'utf8'), Number(lineNo), !!done);
   if (!result.ok) return { error: 'That line is not a checkbox' };
@@ -1649,7 +1657,7 @@ function editPlanItem(projectId, kind, lineNo, text) {
   if (!project) return { error: 'Project not found' };
   const name = PLAN_FILE_BY_KIND[kind];
   if (!name) return { error: `Unknown file: ${kind}` };
-  const filePath = path.join(project.root, name);
+  const filePath = notesPath(project, name);
   if (!fs.existsSync(filePath)) return { error: `${name} does not exist yet` };
   if (!String(text || '').trim()) return { error: 'Nothing to save' };
   const result = planParser.setLineText(fs.readFileSync(filePath, 'utf8'), Number(lineNo), text);
@@ -1667,7 +1675,7 @@ function appendPlanItem(projectId, kind, text) {
   if (!name) return { error: `Unknown file: ${kind}` };
   const clean = String(text || '').trim();
   if (!clean) return { error: 'Nothing to add' };
-  const filePath = path.join(project.root, name);
+  const filePath = notesPath(project, name);
   const heading = `${project.name} ${kind === 'plan' ? 'plan tracker' : 'todos'}`;
   const content = planParser.appendItem(readTextOrEmpty(filePath), clean, heading);
   fs.writeFileSync(filePath, content, 'utf8');
@@ -1691,7 +1699,7 @@ function adoptPlan(projectId, filename, { replace = false } = {}) {
   if (!project) return { error: 'Project not found' };
   const source = path.join(plansDir, path.basename(String(filename || '')));
   if (!fs.existsSync(source)) return { error: 'That plan file no longer exists' };
-  const target = path.join(project.root, 'plan.md');
+  const target = notesPath(project, 'plan.md');
   if (!replace && hasBody(readTextOrEmpty(target))) {
     return { error: 'plan.md already has content', exists: true };
   }
@@ -1700,7 +1708,7 @@ function adoptPlan(projectId, filename, { replace = false } = {}) {
   return { ok: true, planPath: target };
 }
 
-// The watcher: one fs.watch per project folder, looking only at the two
+// The watcher: one fs.watch per project's notes folder, looking only at the two
 // checklist files. When a tick appears that the page did not make, the most
 // recently started running session of that project gets the credit.
 const planWatchers = new Map(); // projectId → { watcher, snapshots: Map<name, content> }
@@ -1721,19 +1729,25 @@ function refreshPlanWatchers() {
     planWatchers.delete(id);
   }
   for (const row of rows) {
-    if (planWatchers.has(row.id) || !isDirectory(row.root)) continue;
+    if (planWatchers.has(row.id) || !isDirectory(notesFolder(row))) continue;
     startPlanWatcher(row);
   }
 }
 
+/** The folder that holds the tracker and the todos. */
+function notesFolder(project) {
+  return path.dirname(notesPath(project, TRACKER_FILE));
+}
+
 function startPlanWatcher(row) {
+  const dir = notesFolder(row);
   const snapshots = new Map();
-  for (const name of [TRACKER_FILE, TODOS_FILE]) snapshots.set(name, readTextOrEmpty(path.join(row.root, name)));
+  for (const name of [TRACKER_FILE, TODOS_FILE]) snapshots.set(name, readTextOrEmpty(notesPath(row, name)));
   const pending = new Set();
   let timer = null;
   let watcher;
   try {
-    watcher = fs.watch(row.root, (_event, filename) => {
+    watcher = fs.watch(dir, (_event, filename) => {
       const name = String(filename || '');
       if (name !== TRACKER_FILE && name !== TODOS_FILE) return;
       pending.add(name);
@@ -1748,10 +1762,10 @@ function startPlanWatcher(row) {
       }, 300);
     });
   } catch (err) {
-    log.error?.(`[projects] could not watch ${row.root}`, err);
+    log.error?.(`[projects] could not watch ${dir}`, err);
     return;
   }
-  watcher.on('error', (err) => log.error?.(`[projects] watcher error for ${row.root}`, err));
+  watcher.on('error', (err) => log.error?.(`[projects] watcher error for ${dir}`, err));
   planWatchers.set(row.id, { watcher, snapshots });
 }
 
@@ -1770,7 +1784,7 @@ function onPlanFileChanged(projectId, name) {
   const project = db.getProject(projectId);
   const entry = planWatchers.get(projectId);
   if (!project || !entry) return;
-  const next = readTextOrEmpty(path.join(project.root, name));
+  const next = readTextOrEmpty(notesPath(project, name));
   const prev = entry.snapshots.get(name) || '';
   entry.snapshots.set(name, next);
   if (next === prev) return;
@@ -1897,7 +1911,7 @@ module.exports = {
   projectGitGraphFileAtRevision, projectGitGraphFileDiffBetween,
   syncProjectBrief, syncAllProjectBriefs, saveBrief, createProjectFile, addProjectFiles, listAddedFiles, listRecentProjectFiles,
   launchContext, mergeAddDirs, worktreeParentFor,
-  PROJECT_FILES, ADDED_FILES_DIR,
+  PROJECT_FILES, ADDED_FILES_DIR, notesPath,
   readProjectPlan, setPlanItem, appendPlanItem, recordPlanLink, adoptPlan,
   initPlanWatch, refreshPlanWatchers, stopPlanWatchers,
   listTemplates, templatesRoot, renderTemplateText, editPlanItem,
