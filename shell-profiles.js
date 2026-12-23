@@ -160,23 +160,67 @@ function isWslShell(shellPath) {
   return base === 'wsl.exe' || base === 'wsl';
 }
 
+// What .NET's char.IsWhiteSpace accepts: JS \s lacks U+0085 and adds U+FEFF, and a
+// difference would mispredict when PowerShell wraps an argument in quotes.
+const DOTNET_WHITESPACE = /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+
+// Windows PowerShell 5.1 does not escape embedded double quotes when it builds a
+// native command line, so `a" --flag "b` would reach the CLI as extra options.
+// It wraps an argument in quotes only when some whitespace sits outside the
+// argument's own quote pairs (backslashes are ignored in that count).
+function escapeForWindowsPowerShell(s) {
+  let quotes = 0;
+  let wrapped = false;
+  for (const c of s) {
+    if (c === '"') quotes++;
+    else if (quotes % 2 === 0 && DOTNET_WHITESPACE.test(c)) wrapped = true;
+  }
+  if (wrapped || !DOTNET_WHITESPACE.test(s)) {
+    const escaped = s.replace(/(\\*)"/g, '$1$1\\"');
+    return wrapped ? escaped.replace(/\\+$/, '$&$&') : escaped;
+  }
+  // All whitespace is already inside quotes: PowerShell will not wrap, and
+  // escaping would expose it. Keep the quotes balanced; they are lost, not split.
+  return (quotes % 2 ? s + '"' : s).replace(/\\+(?=")/g, '$&$&');
+}
+
 // Shell-quote one argv token per shell family
 function quoteArgForShell(shellPath, value) {
   const s = value == null ? '' : String(value);
   const base = path.basename(shellPath).toLowerCase();
-  const isBashLike = base.includes('bash') || base.includes('zsh') || base === 'sh' || base === 'dash' || base === 'ksh' || base === 'fish' || base === 'nu' || isWslShell(shellPath);
+  const isBashLike = base.includes('bash') || base.includes('zsh') || base === 'sh' || base === 'dash' || base === 'ksh' || isWslShell(shellPath);
   const isPowerShell = base.includes('powershell') || base.includes('pwsh');
 
+  if (base === 'fish') {
+    // fish: \\ and \' are escapes inside single quotes, unlike in POSIX shells
+    return "'" + s.replace(/[\\']/g, '\\$&') + "'";
+  }
+  if (base === 'nu') {
+    // Nushell: single quotes have no escape at all; double quotes do, and do not interpolate
+    return '"' + s.replace(/[\\"]/g, '\\$&') + '"';
+  }
   if (isBashLike) {
     // POSIX: wrap in single quotes, escape embedded single quotes as '\''
     return "'" + s.replace(/'/g, "'\\''") + "'";
   }
   if (isPowerShell) {
-    // PowerShell: single-quoted string, escape ' as ''
-    return "'" + s.replace(/'/g, "''") + "'";
+    // PowerShell: single-quoted string, escaped by doubling. The typographic
+    // quotes U+2018-U+201B close such a string too.
+    // Known limit: when the command resolves to a .cmd/.bat shim, PowerShell hands
+    // the arguments to cmd.exe, which parses them again: a " followed by & (or a
+    // %VAR%) is still live there. The target is unknown here, and escaping for
+    // cmd.exe would corrupt the argument for a real executable.
+    const arg = base.includes('powershell') ? escapeForWindowsPowerShell(s) : s;
+    return "'" + arg.replace(/['\u2018-\u201B]/g, '$&$&') + "'";
   }
-  // cmd.exe: double-quote, escape " as \" and ^-escape shell metachars
-  const escaped = s.replace(/"/g, '\\"').replace(/([&|<>^%])/g, '^$1');
+  // cmd.exe: double-quote. A " is doubled so the text after it stays inside
+  // quotes, for cmd, for a .cmd shim and for the program; & | < > ^ are literal
+  // there. Quotes do not protect %: follow each one with an empty expansion,
+  // %cd:~,%, so that it can never open a variable name. A line break would end
+  // the command, so it becomes a space.
+  const escaped = s.replace(/\r\n?|\n/g, ' ')
+    .replace(/(\\*)"/g, '$1$1""').replace(/\\+$/, '$&$&')
+    .replace(/%/g, '%%cd:~,%');
   return '"' + escaped + '"';
 }
 
@@ -184,17 +228,20 @@ function quoteArgvForShell(shellPath, argv) {
   return argv.map(a => quoteArgForShell(shellPath, a)).join(' ');
 }
 
-// Returns spawn args appropriate for the resolved shell
+// Returns node-pty spawn args appropriate for the resolved shell: an array, or for
+// a cmd.exe command the raw command line as a string.
 function shellArgs(shellPath, cmd, extraArgs) {
   const base = path.basename(shellPath).toLowerCase();
   const isBashLike = base.includes('bash') || base.includes('zsh') || base === 'sh';
   const isFish = base === 'fish';
   const isNushell = base === 'nu';
 
-  // WSL: pass command via -- to the distribution shell
-  // cwd is handled separately via --cd in the spawn call
+  // WSL: pass command via --exec to the distribution shell
+  // cwd is handled separately via --cd in the spawn call.
+  // --exec, not --: the latter runs the line through the distribution's default
+  // shell first, which would expand $(...) inside the quoted command.
   if (isWslShell(shellPath)) {
-    if (cmd) return [...(extraArgs || []), '--', 'bash', '-l', '-i', '-c', cmd];
+    if (cmd) return [...(extraArgs || []), '--exec', 'bash', '-l', '-i', '-c', cmd];
     return [...(extraArgs || []), '--', 'bash', '-l', '-i'];
   }
 
@@ -203,6 +250,10 @@ function shellArgs(shellPath, cmd, extraArgs) {
     if (isFish) return ['-l', '-c', cmd];
     if (isNushell) return ['-l', '-c', cmd];
     if (base.includes('powershell') || base.includes('pwsh')) return ['-NoLogo', '-Command', cmd];
+    // node-pty rewrites " as \" in an array, which cmd.exe does not understand; it
+    // passes a string through as is. /s strips exactly the outer quotes, /e:on
+    // keeps the %cd:~,% of quoteArgForShell working if extensions are off.
+    if (base === 'cmd.exe' || base === 'cmd') return '/e:on /s /c "' + cmd + '"';
     return ['/C', cmd];
   }
   if (isBashLike) return ['-l', '-i'];

@@ -345,7 +345,7 @@ class ViewerPanel {
     } else {
       this.previewEl.className = 'markdown-preview';
       this.previewEl.style.display = 'block';
-      this.previewEl.innerHTML = window.marked.parse(this.getContent());
+      this.previewEl.innerHTML = renderMarkdown(this.getContent());
     }
   }
 

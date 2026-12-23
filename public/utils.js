@@ -58,6 +58,37 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
+// Markdown may come from a shared repository, so its HTML is untrusted.
+const MARKDOWN_SANITIZE_OPTIONS = {
+  USE_PROFILES: { html: true },
+  // Page-wide or overlay styling (the app styles some ids), and forms that submit elsewhere.
+  FORBID_TAGS: ['style', 'form'],
+  FORBID_ATTR: ['style', 'srcset', 'id'],
+  // DOMPurify's default list, minus //host and \\host: the app page is file://,
+  // where those are network shares and loading one sends Windows credentials.
+  ALLOWED_URI_REGEXP: /^(?![\\/]{2})(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+};
+
+// The app's own classes would let a document draw a fake overlay or dialog. Only
+// the language of a code block is kept.
+function keepLanguageClassOnly(node, data) {
+  if (data.attrName !== 'class') return;
+  data.attrValue = data.attrValue.split(/\s+/).filter(name => name.startsWith('language-')).join(' ');
+  if (!data.attrValue) data.keepAttr = false;
+}
+
+let markdownHookPurifier = null;
+
+/** Markdown to HTML that is safe for innerHTML. Plain text when it cannot be sanitized. */
+function renderMarkdown(text) {
+  if (!window.marked || !window.DOMPurify?.isSupported) return `<pre>${escapeHtml(text)}</pre>`;
+  if (markdownHookPurifier !== window.DOMPurify) {
+    window.DOMPurify.addHook('uponSanitizeAttribute', keepLanguageClassOnly);
+    markdownHookPurifier = window.DOMPurify;
+  }
+  return window.DOMPurify.sanitize(window.marked.parse(text), MARKDOWN_SANITIZE_OPTIONS);
+}
+
 // escapeHtml() leaves quotes alone; use this for values inside quoted attributes.
 function escapeAttr(str) {
   return String(str == null ? '' : str)
