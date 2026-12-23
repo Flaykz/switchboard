@@ -252,3 +252,30 @@ test('a symlinked guidance file is followed inside the repository only', (t) => 
     assert.match(s.preview().error, /links outside the repository/);
   } finally { s.cleanup(); }
 });
+
+test('a reference previewed before instructions.md exists is added once it does', () => {
+  const s = setup({ instructions: false });
+  try {
+    s.put('CLAUDE.md', 'team\n');
+    assert.equal(s.preview().code, 'NO_INSTRUCTIONS');
+    const early = referencePreview(s.project, s.folders, { instructionsPlanned: true });
+    assert.deepEqual(early.files.map(f => [f.name, f.action]), [['CLAUDE.md', 'append']]);
+    assert.equal(s.apply(early.files).code, 'NO_INSTRUCTIONS', 'adding stays strict');
+    assert.equal(s.get('CLAUDE.md'), 'team\n');
+    assert.equal(writeInstructions(s.project, s.folders, null).written, true);
+    assert.deepEqual(s.apply(early.files).written, ['CLAUDE.md']);
+    assert.equal(s.get('CLAUDE.md'), `team\n\n${REFERENCE_LINE}\n`);
+  } finally { s.cleanup(); }
+});
+
+test('a guidance file edited between the early preview and the addition is left alone', () => {
+  const s = setup({ instructions: false });
+  try {
+    s.put('AGENTS.md', 'team\n');
+    const early = referencePreview(s.project, s.folders, { instructionsPlanned: true });
+    writeInstructions(s.project, s.folders, null);
+    s.put('AGENTS.md', 'team, edited\n');
+    assert.equal(s.apply(early.files).code, 'CHANGED');
+    assert.equal(s.get('AGENTS.md'), 'team, edited\n');
+  } finally { s.cleanup(); }
+});

@@ -78,6 +78,8 @@ contextBridge.exposeInMainWorld('api', {
   getProjectInstructions: (id) => ipcRenderer.invoke('get-project-instructions', id),
   writeProjectInstructions: (id, seen) => ipcRenderer.invoke('write-project-instructions', id, seen),
   addInstructionsReference: (id, shown) => ipcRenderer.invoke('add-instructions-reference', id, shown),
+  previewNotesFolder: (spec) => ipcRenderer.invoke('preview-notes-folder', spec),
+  setProjectNotesFolder: (id, opts) => ipcRenderer.invoke('set-project-notes-folder', id, opts),
   addProjectFiles: (id, sourcePaths) => ipcRenderer.invoke('add-project-files', id, sourcePaths),
   listRecentProjectFiles: (id) => ipcRenderer.invoke('list-recent-project-files', id),
   getProjectPlan: (id) => ipcRenderer.invoke('get-project-plan', id),

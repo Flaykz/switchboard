@@ -54,6 +54,7 @@ function loadPage(project, { realPanel = false } = {}) {
     open(_title, filePath, content) { this.filePath = filePath; this.buffer = content; calls.opened.push(filePath); },
     getContent() { return this.buffer; },
     async relocate(_title, filePath) { this.filePath = filePath; calls.relocated.push(filePath); },
+    destroy() { this.filePath = ''; this.buffer = ''; },
   } };
   const host = { isConnected: true, innerHTML: '', replaceChildren() { this.innerHTML = ''; } };
   const body = { classList: { add() {} }, set innerHTML(_html) { host.innerHTML = ''; }, querySelector: () => ({}) };
@@ -84,6 +85,8 @@ function loadPage(project, { realPanel = false } = {}) {
     window: { api: {
       readMemory: async (filePath) => { calls.read.push(filePath); return 'text'; },
       readProjectFile: async (_root, rel) => (existing.has(rel) ? { ok: true, content: '' } : { ok: false }),
+      // The repository holds its notes unless a test says otherwise.
+      previewNotesFolder: async () => ({ ok: true, files: [{ name: 'plan.md', state: 'kept' }] }),
       createProjectFile: async (_id, name) => { calls.create.push(name); existing.add(noteEntry(project, name)); return { ok: true }; },
       readProjectNote: async (_id, name) => {
         calls.note.push(name);
@@ -106,6 +109,7 @@ function loadPage(project, { realPanel = false } = {}) {
   });
   context.window.window = context.window;
   vm.runInContext(read('notes-path.js').replace("typeof window !== 'undefined' ? window : globalThis", 'globalThis'), context);
+  vm.runInContext(read('project-notes-state-view.js').replace("typeof window !== 'undefined' ? window : globalThis", 'globalThis'), context);
   const source = read('projects-view.js');
   const between = (start, end) => {
     const from = source.indexOf(start), to = source.indexOf(end);
@@ -114,9 +118,11 @@ function loadPage(project, { realPanel = false } = {}) {
   };
   vm.runInContext([
     between('function fileKey(', '// parsePlan and parseTodos come from'),
+    between('async function appendTodo(', '/** Open one of the project'),
     between('function openProjectFileInEditor(', 'function phasePrompt('),
     between('async function saveProjectEditorFile(', 'async function listProjectDir('),
     between('async function renderFilesTab(', '/** True when plan.md holds'),
+    between('function notesUnavailableHtml(', '/** Show a "Saved" mark'),
   ].join('\n'), context);
   const restore = () => context.renderFilesTab(project, body);
   if (realPanel) withRealPanel(context, between('function ensureProjectEditor()', 'function isBriefFile('));
@@ -317,4 +323,190 @@ test('a save right after the move does not use the old path', async () => {
   assert.deepEqual({ ...await context.saveProjectEditorFile(old, 'edited') }, { ok: true });
   assert.deepEqual(calls.saved, []);
   assert.deepEqual(calls.savedNotes, ['plan.md']);
+});
+
+test('the editor follows a change between the project folder and a repository', async () => {
+  const project = { ...separate, id: 'p2' };
+  const { context, calls, state, editor, disk, restore } = loadPage(project);
+  context.window.api.readProjectFile = async () => ({ ok: true, content: 'root plan\n' });
+  disk.set('plan.md', 'repo plan\n');
+  context.openProjectFileInEditor(project, 'plan.md');
+  await restore();
+  assert.equal(editor.panel.buffer, 'root plan\n');
+
+  project.notesDir = REPO_NOTES;
+  await restore();
+  assert.equal(state.selected, `${REPO_NOTES}\\plan.md`);
+  assert.equal(editor.rel, state.selected);
+  assert.equal(editor.panel.buffer, 'repo plan\n', 'the new file is read, not the old buffer moved');
+  assert.deepEqual(calls.relocated, []);
+
+  project.notesDir = null;
+  await restore();
+  assert.equal(editor.rel, null, 'nothing still points at the repository file');
+  assert.equal(state.selected, null);
+  assert.deepEqual(calls.create, [], 'going back writes nothing');
+});
+
+test('unsaved text survives a change between root and repository, and is not written without asking', async () => {
+  for (const toRepo of [true, false]) {
+    const project = { ...(toRepo ? separate : inRepo), id: 'p2' };
+    const { context, calls, state, editor, disk, restore, answers } = loadPage(project);
+    context.window.api.readProjectFile = async () => ({ ok: true, content: 'first\n' });
+    disk.set('plan.md', 'first\n');
+    context.openProjectFileInEditor(project, 'plan.md');
+    await restore();
+    editor.panel.buffer = 'typed\n';
+
+    project.notesDir = toRepo ? REPO_NOTES : null;
+    disk.set('plan.md', 'other\n');
+    await restore();
+    const moved = noteEntry(project, 'plan.md');
+    assert.equal(editor.rel, moved);
+    assert.equal(editor.panel.buffer, 'typed\n');
+    // Main resolves what it is given: an absolute path, in the new place.
+    const target = toRepo ? moved : `${WIN}/plan.md`;
+    assert.deepEqual(calls.relocated, [target]);
+    assert.equal(state.selected, moved, 'the kept text stays on screen');
+
+    // The next click on the file finds the text, not the disk's.
+    const opened = calls.opened.length;
+    context.openProjectFileInEditor(project, 'plan.md');
+    await restore();
+    assert.equal(calls.opened.length, opened);
+    assert.equal(editor.panel.buffer, 'typed\n');
+
+    assert.deepEqual({ ...await context.saveProjectEditorFile(target, 'typed\n') }, { ok: false });
+    assert.equal(calls.confirms.length, 1);
+    assert.deepEqual(calls.saved, []);
+    assert.equal(disk.get('plan.md'), 'other\n');
+    answers.confirm = true;
+    assert.deepEqual({ ...await context.saveProjectEditorFile(target, 'typed\n') }, { ok: true });
+    assert.deepEqual(calls.saved, toRepo ? [] : [target]);
+    if (toRepo) assert.equal(disk.get('plan.md'), 'typed\n');
+  }
+});
+
+test('after a change of folder nothing keeps the old files, except unsaved text of a moved repository', async () => {
+  const project = { ...inRepo };
+  const { context, calls, state, editor, disk, restore } = loadPage(project);
+  disk.set('plan.md', 'plan\n');
+  context.openProjectFileInEditor(project, 'plan.md');
+  await context.loadProjectFiles(project);
+  await restore();
+  assert.equal(context.unsavedNotesText(project), null);
+  editor.panel.buffer = 'typed\n';
+  assert.deepEqual({ ...context.unsavedNotesText(project) }, { name: 'plan.md', isNote: true });
+
+  context.settleNotesChange(project.id, { keepText: true });
+  assert.equal(context.fileContent(project, 'plan.md'), null, 'the cache is dropped');
+  assert.equal(editor.panel.buffer, 'typed\n');
+  project.notesDir = 'D:\\moved\\docs\\switchboard';
+  await restore();
+  assert.equal(editor.rel, `${project.notesDir}\\plan.md`);
+  assert.equal(editor.panel.buffer, 'typed\n');
+
+  context.settleNotesChange(project.id, { notesDir: null });
+  assert.equal(editor.rel, null);
+  assert.equal(editor.panel.buffer, '');
+  assert.equal(state.selected, null);
+  project.notesDir = null;
+  await restore();
+  assert.deepEqual(calls.create, []);
+});
+
+test('an unavailable note is reported whichever read finishes last, and stays while cached', async () => {
+  const project = { ...inRepo };
+  const { context } = loadPage(project);
+  context.window.api.readProjectNote = async (_id, name) => (name === 'plan.md'
+    ? { ok: false, code: 'NOTES_UNAVAILABLE', error: 'Notes not found: plan.md is not a regular file' }
+    : { ok: true, content: '' });
+  await context.loadProjectFiles(project);
+  assert.match(project.notesError, /not a regular file/);
+  project.notesError = null;
+  await context.loadProjectFiles(project);
+  assert.match(project.notesError, /not a regular file/);
+});
+
+test('a repository without docs/switchboard is said so, and adding there is confirmed', async () => {
+  const project = { ...inRepo };
+  const { context, calls, answers } = loadPage(project);
+  let present = false;
+  const appended = [];
+  context.window.api.previewNotesFolder = async (spec) => {
+    assert.equal(spec.folder, 'C:\\Users\\me\\repo');
+    return { ok: true, files: [{ name: 'plan.md', state: present ? 'kept' : 'later' }] };
+  };
+  context.window.api.appendPlanItem = async (...args) => { appended.push(args); return { ok: true }; };
+  await context.loadProjectFiles(project);
+  assert.equal(context.notesAbsent(project), true);
+
+  assert.equal(await context.appendTodo(project, 'x'), false);
+  assert.match(calls.confirms[0], /another branch/);
+  assert.deepEqual(appended, []);
+  answers.confirm = true;
+  assert.equal(await context.appendTodo(project, 'x'), true);
+  assert.equal(appended.length, 1);
+
+  present = true;
+  await context.loadProjectFiles(project, { force: true });
+  assert.equal(context.notesAbsent(project), false);
+
+  project.notesError = 'Notes not found: gone';
+  assert.equal(await context.appendTodo(project, 'y'), false);
+  assert.equal(appended.length, 1);
+  assert.deepEqual(calls.alerts, ['Notes not found: gone']);
+});
+
+test('re-rendering keeps unsaved text when main spells the file path its own way', async () => {
+  const project = { ...separate };
+  const { context, editor, restore } = loadPage(project);
+  context.window.api.readProjectFile = async () => ({ ok: true, content: 'root plan\n', filePath: `${WIN}\\plan.md` });
+  context.openProjectFileInEditor(project, 'plan.md');
+  await restore();
+  editor.panel.buffer = 'typed\n';
+  await restore();
+  assert.equal(editor.panel.buffer, 'typed\n');
+});
+
+test('adding to a repository whose notes could not be checked is confirmed', async () => {
+  for (const look of [async () => ({ ok: false, error: 'x' }), async () => ({ error: 'ipc' }), async () => { throw new Error('gone'); }]) {
+    const { context, calls, answers } = loadPage({ ...inRepo });
+    assert.equal(await context.confirmNotesAdd(inRepo, { look }), false);
+    assert.match(calls.confirms[0], /Could not check/);
+    answers.confirm = true;
+    assert.equal(await context.confirmNotesAdd(inRepo, { look }), true);
+    calls.confirms.length = 0;
+    assert.equal(await context.confirmNotesAdd(separate, { look }), true);
+    assert.deepEqual(calls.confirms, []);
+  }
+});
+
+test('unsaved text kept back in the project folder can be saved where the note does not exist yet', async () => {
+  const project = { ...inRepo };
+  const { context, calls, editor, disk, restore, answers } = loadPage(project);
+  const root = new Map();
+  context.window.api.createProjectFile = async (_id, name, content) => {
+    if (root.has(name)) return { ok: true, created: false };
+    root.set(name, content);
+    return { ok: true, created: true };
+  };
+  context.window.api.saveFileForPanel = async (filePath, content) => {
+    if (!root.has('plan.md')) return { ok: false, error: 'File does not exist' };
+    root.set('plan.md', content);
+    calls.saved.push(filePath);
+    return { ok: true };
+  };
+  disk.set('plan.md', 'repo\n');
+  context.openProjectFileInEditor(project, 'plan.md');
+  await restore();
+  editor.panel.buffer = 'typed\n';
+  project.notesDir = null;
+  await restore();
+  answers.confirm = true;
+  assert.deepEqual({ ...await context.saveProjectEditorFile(editor.panel.filePath, 'typed\n') }, { ok: true });
+  assert.equal(root.get('plan.md'), 'typed\n');
+  assert.deepEqual(calls.alerts, []);
+  assert.deepEqual({ ...await context.saveProjectEditorFile(editor.panel.filePath, 'more\n') }, { ok: true });
+  assert.equal(root.get('plan.md'), 'more\n');
 });

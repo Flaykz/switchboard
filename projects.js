@@ -133,6 +133,8 @@ function foldersSection(folderPaths, notesDir) {
 // them only when the user brings the plan or the todos up. None of these
 // files is created up front: the agent makes them when it first needs them.
 const PROJECT_FILES = NOTE_FILES;
+// The files that make up a project's notes: memory.md never leaves the root.
+const PLAN_FILES = NOTE_FILES.filter(name => name !== 'memory.md');
 
 /** The one place main resolves a note file (plan, tracker, todos, memory). */
 function notesPath(project, name) {
@@ -570,14 +572,17 @@ function syncBriefFile(filePath, block) {
  */
 async function syncProjectBrief(projectId) {
   const project = db.getProject(projectId);
-  if (!project) return;
+  if (!project) return [];
   const folders = db.listProjectFolders(projectId);
   const block = managedBlock(project.name, project.root, folders.map(f => f.path), project.notesDir);
+  const failed = [];
   for (const file of BRIEF_FILES) {
     try { syncBriefFile(path.join(project.root, file), block); } catch (err) {
       log.error?.(`[projects] could not update ${file} in ${project.root}`, err);
+      failed.push(file);
     }
   }
+  return failed;
 }
 
 /**
@@ -698,6 +703,8 @@ function projectNode(row, folderRows = [], trackRows = [], scheduleRows = []) {
     defaultCwd: row.defaultCwd || null,
     notesDir: row.notesDir || null,
     notesError: projectNotes.notesError(row, folderRows),
+    // Only a folder that is gone can be replaced by the one it moved to.
+    notesCarrierMissing: !!row.notesDir && isMissing(projectNotes.notesCarrier(row.notesDir)),
     snoozedUntil: row.snoozedUntil || null,
     snoozedAt: row.snoozedAt || null,
     created: row.created, modified: row.modified,
@@ -732,12 +739,173 @@ async function notesDirForNewProject(value, folders) {
   if (!folder) return { error: 'Notes folder must be one of the attached folders' };
   // A new worktree does not exist yet, so it cannot be checked before writing.
   if (folder.mode !== 'in-place') return { error: 'Notes can only be kept in a folder attached in place, not on a new worktree' };
-  try { await git.repoRoot(folder.path); } catch {
-    return { error: `Notes folder is not inside a git repository: ${folder.path}` };
-  }
-  const reason = projectNotes.notesDirError(folder.path);
-  if (reason) return { error: `Cannot keep notes in ${folder.path}: ${reason}` };
+  const refused = await notesCarrierError(folder.path);
+  if (refused) return { error: refused };
   return { notesDir: projectNotes.notesDirIn(folder.path) };
+}
+
+/** Why a folder cannot carry the notes, or null. */
+async function notesCarrierError(folderPath) {
+  try { await git.repoRoot(folderPath); } catch {
+    return `Notes folder is not inside a git repository: ${folderPath}`;
+  }
+  return unusableCarrier(folderPath);
+}
+
+/** The part of notesCarrierError that can be checked again without waiting. */
+function unusableCarrier(folderPath) {
+  const reason = projectNotes.notesDirError(folderPath);
+  return reason ? `Cannot keep notes in ${folderPath}: ${reason}` : null;
+}
+
+// --- Changing where the notes are kept ---
+// Nothing is copied or moved on disk: only the project points elsewhere.
+
+/** The attached folder a path names, whatever its spelling. */
+function attachedFolder(folders, folderPath) {
+  return folders.find(f => projectNotes.samePath(f.path, folderPath))
+    || folders.find(f => realOrResolved(f.path) === realOrResolved(folderPath))
+    || null;
+}
+
+const WORKTREE_REFUSAL = 'Notes can only be kept in a folder attached in place, not on a worktree';
+
+/**
+ * True when carrier is, or is inside, a worktree folder of the project:
+ * removing that checkout would delete the notes with it.
+ */
+function inWorktree(folders, carrier) {
+  const held = realOrResolved(carrier);
+  return folders.some(f => f.mode === 'worktree' && projectNotes.within(realOrResolved(f.path), held));
+}
+
+/** True only when nothing is there: an unreadable folder is not a moved one. */
+function isMissing(p) {
+  try { fs.statSync(p); return false; } catch (err) {
+    return err.code === 'ENOENT' || err.code === 'ENOTDIR';
+  }
+}
+
+/**
+ * What a project would find if its notes were kept in `folder` (null: the
+ * project folder). Read only. projectId, when given, is the project that is
+ * changing; without it this is the preview of a new project.
+ * { ok, notesDir, files: [{ name, state: 'kept'|'created'|'later' }], hasNotes,
+ *   reference } where reference is referencePreview's answer (null at the root).
+ */
+async function notesFolderPreview({ folder, projectId } = {}) {
+  const fail = (error, code) => ({ ok: false, error, ...(code ? { code } : {}) });
+  if (folder !== null && (typeof folder !== 'string' || !path.isAbsolute(folder))) return fail('Notes folder must be an absolute path');
+  if (folder !== null) {
+    const refused = await notesCarrierError(path.resolve(folder));
+    if (refused) return fail(refused);
+  }
+  const project = projectId ? db.getProject(projectId) : null;
+  if (projectId && !project) return fail('Project not found');
+
+  let carrier = null;
+  if (folder !== null) {
+    const folders = project ? db.listProjectFolders(projectId) : [];
+    const attached = attachedFolder(folders, folder);
+    carrier = attached ? attached.path : path.resolve(folder);
+    if (inWorktree(folders, carrier)) return fail(WORKTREE_REFUSAL, 'WORKTREE');
+  }
+  const notesDir = carrier ? projectNotes.notesDirIn(carrier) : null;
+  const names = carrier ? [...PLAN_FILES, projectInstructions.INSTRUCTIONS_FILE] : PLAN_FILES;
+  const dir = notesDir || project?.root || null;
+  const found = dir ? projectNotes.notesFiles(dir, names) : names.map(name => ({ name, exists: false, isFile: false }));
+  const files = found.map(f => ({
+    name: f.name,
+    state: f.exists ? 'kept' : f.name === projectInstructions.INSTRUCTIONS_FILE ? 'created' : 'later',
+  }));
+  const hasNotes = found.some(f => f.isFile && PLAN_FILES.includes(f.name));
+  const reference = carrier
+    ? projectReference.referencePreview({ notesDir }, [{ path: carrier }], { instructionsPlanned: true })
+    : null;
+  return { ok: true, notesDir, files, hasNotes, reference };
+}
+
+/**
+ * Keep a project's notes in `folder` (null: the project folder). `expected` is
+ * the notesDir the user was looking at. replaceMissing: the repository moved, so
+ * the new folder takes the place of the old one. allowEmpty: accept a target
+ * with no notes yet.
+ * { ok, project, warnings, unchanged? } | { ok: false, error, code? } with code
+ * CHANGED, NO_NOTES, WORKTREE or OLD_PRESENT.
+ */
+async function setNotesFolder(projectId, { folder, expected, replaceMissing = false, allowEmpty = false } = {}) {
+  const fail = (error, code) => ({ ok: false, error, ...(code ? { code } : {}) });
+  if (!db.getProject(projectId)) return fail('Project not found');
+  if (folder !== null && (typeof folder !== 'string' || !path.isAbsolute(folder))) return fail('Notes folder must be an absolute path');
+  if (expected !== null && typeof expected !== 'string') return fail('The current notes folder is required');
+  if (folder !== null) {
+    const refused = await notesCarrierError(path.resolve(folder));
+    if (refused) return fail(refused);
+  }
+
+  // Nothing below waits until the rows are written: what was read before the
+  // await above may be stale by now.
+  const project = db.getProject(projectId);
+  if (!project) return fail('Project not found');
+  const folders = db.listProjectFolders(projectId);
+  const current = project.notesDir || null;
+  let attached = null;
+  let carrier = null;
+  if (folder !== null) {
+    attached = attachedFolder(folders, folder);
+    carrier = attached ? attached.path : path.resolve(folder);
+    if (inWorktree(folders, carrier)) return fail(WORKTREE_REFUSAL, 'WORKTREE');
+    const unusable = unusableCarrier(carrier);
+    if (unusable) return fail(unusable);
+  }
+  const notesDir = carrier ? projectNotes.notesDirIn(carrier) : null;
+  const same = (a, b) => (a === null || b === null ? a === b : projectNotes.samePath(a, b));
+  // Already there (a repeated click, another window): nothing left to do.
+  if (same(current, notesDir) && (!carrier || attached)) {
+    return { ok: true, unchanged: true, project: loadProjectNode(projectId), warnings: [] };
+  }
+  if (!same(current, expected)) return fail('The notes folder of this project changed meanwhile.', 'CHANGED');
+  let replaced = null;
+  if (replaceMissing) {
+    const old = current && projectNotes.notesCarrier(current);
+    if (!old || !carrier || !isMissing(old)) return fail('The previous folder is still there, so it is not replaced.', 'OLD_PRESENT');
+    replaced = folders.find(f => projectNotes.samePath(f.path, old)) || null;
+  }
+  const hasNotes = projectNotes.notesFiles(notesDir || project.root, PLAN_FILES).some(f => f.isFile);
+  if (!hasNotes && !allowEmpty) return fail('There is no plan or todos there.', 'NO_NOTES');
+
+  if (replaced) {
+    moveFolderRows(projectId, replaced.path, carrier);
+  } else if (carrier && !attached) {
+    const sortOrder = folders.reduce((max, f) => Math.max(max, f.sortOrder || 0), -1) + 1;
+    db.upsertProjectFolder({ projectId, path: carrier, mode: 'in-place', sortOrder });
+  }
+  db.updateProject(projectId, { notesDir, modified: new Date().toISOString() });
+
+  // The change is made: what fails from here on is reported, not undone.
+  const warnings = [];
+  const attempt = async (label, run) => {
+    try { await run(); } catch (err) {
+      log.error?.(`[projects] ${label}`, err);
+      warnings.push(`${label}: ${err.message}`);
+    }
+  };
+  if (notesDir) {
+    await attempt(projectInstructions.INSTRUCTIONS_FILE, () => {
+      const written = projectInstructions.createInstructionsIfMissing(db.getProject(projectId), db.listProjectFolders(projectId));
+      if (!written.ok) warnings.push(`${projectInstructions.INSTRUCTIONS_FILE}: ${written.error}`);
+    });
+  }
+  await attempt('Project instructions', async () => {
+    for (const file of await syncProjectBrief(projectId)) warnings.push(`${file} could not be updated in ${project.root}`);
+  });
+  await attempt('File watching', () => refreshPlanWatchers());
+  await attempt('Refresh', () => {
+    notifyRendererProjectsChanged();
+    planCtx?.send?.('project-plan-changed', projectId);
+  });
+  log.info?.(`[projects] notes of "${project.name}" are now in ${notesDir || project.root}`);
+  return { ok: true, project: loadProjectNode(projectId), warnings };
 }
 
 async function createProject(spec) {
@@ -804,10 +972,11 @@ async function createProject(spec) {
     }));
   }
 
-  const errors = [];
+  const errors = []; // worktrees that could not be made
+  const notesErrors = [];
   if (notesDir) {
     const written = projectInstructions.createInstructionsIfMissing(row, db.listProjectFolders(row.id));
-    if (!written.ok) errors.push(`${projectInstructions.INSTRUCTIONS_FILE}: ${written.error}`);
+    if (!written.ok) notesErrors.push(`${projectInstructions.INSTRUCTIONS_FILE}: ${written.error}`);
   }
   for (const f of folders.filter(f => f.mode === 'worktree')) {
     const result = await attachWorktree(db.getProject(row.id), { path: f.path, branch: f.branch, copyEnv: f.copyEnv }, { notify: false });
@@ -817,7 +986,7 @@ async function createProject(spec) {
   log.info?.(`[projects] created "${name}" at ${root}`);
   refreshPlanWatchers();
   notifyRendererProjectsChanged();
-  return { ok: true, project: loadProjectNode(row.id), errors };
+  return { ok: true, project: loadProjectNode(row.id), errors, notesErrors };
 }
 
 function updateProject(id, patch) {
@@ -1079,7 +1248,9 @@ async function detachFolder(id, folderPath, opts = {}) {
   db.deleteProjectFolder(id, folderPath);
   // A default or track cwd that pointed into the detached folder falls back
   // to the project folder rather than a place the project no longer works in.
-  if (row.defaultCwd && isInside(realOrResolved(row.defaultCwd), realOrResolved(folderPath))) {
+  // Read again: removing a worktree waited, and the default may have changed.
+  const defaultCwd = db.getProject(id)?.defaultCwd;
+  if (defaultCwd && isInside(realOrResolved(defaultCwd), realOrResolved(folderPath))) {
     db.updateProject(id, { defaultCwd: null });
   }
   for (const track of db.listTracks(id)) {
@@ -1122,25 +1293,37 @@ async function registerWorktreeFolder(projectId, { path: folderPath, sourcePath,
 }
 
 /**
- * A folder of the project moved on disk (git worktree move): carry its row,
- * and the default and track cwds that pointed inside it, to the new path.
- * Sessions keep the cwd they ran in; only what starts new sessions moves.
+ * The rows of a folder that is now at another path: its own, the default,
+ * notes and track folders that pointed inside it, and the source of the
+ * worktrees made from a repository inside it. Synchronous, so no other write
+ * can come between the read and these.
  */
-async function moveFolderPath(projectId, fromPath, toPath) {
+function moveFolderRows(projectId, from, to) {
   const row = db.getProject(projectId);
-  if (!row) return { error: 'Project not found' };
-  const from = path.resolve(String(fromPath || ''));
-  const to = path.resolve(String(toPath || ''));
   const moveInside = (cwd) => {
     if (!cwd) return null;
     const resolved = path.resolve(cwd);
-    if (resolved !== from && !isInside(resolved, from)) return null;
+    if (!projectNotes.within(from, resolved)) return null;
     return path.join(to, path.relative(from, resolved));
   };
-  const folder = db.listProjectFolders(projectId).find(f => path.resolve(f.path) === from);
+  const folders = db.listProjectFolders(projectId);
+  const folder = folders.find(f => path.resolve(f.path) === from);
   if (folder) {
+    // A target already attached keeps its own row, unless a worktree moved
+    // there: its mode, source and branch replace a stale row. The new row goes
+    // in before the old one goes out, so a failure cannot leave the folder
+    // detached.
+    const targets = folders.filter(f => f !== folder && projectNotes.samePath(f.path, to));
+    if (folder.mode === 'worktree' || !targets.length) {
+      db.upsertProjectFolder({ ...folder, projectId, path: to });
+      // Another spelling of the target would stay as a second row.
+      for (const stale of targets) if (stale.path !== to) db.deleteProjectFolder(projectId, stale.path);
+    }
     db.deleteProjectFolder(projectId, folder.path);
-    db.upsertProjectFolder({ ...folder, projectId, path: to });
+  }
+  for (const worktree of db.listProjectFolders(projectId)) {
+    const sourcePath = worktree.mode === 'worktree' && moveInside(worktree.sourcePath);
+    if (sourcePath) db.upsertProjectFolder({ ...worktree, projectId, sourcePath });
   }
   const defaultCwd = moveInside(row.defaultCwd);
   if (defaultCwd) db.updateProject(projectId, { defaultCwd });
@@ -1151,10 +1334,24 @@ async function moveFolderPath(projectId, fromPath, toPath) {
     if (cwd) db.updateTrack(track.id, { cwd });
   }
   db.updateProject(projectId, { modified: new Date().toISOString() });
-  if (folder || notesDir) await syncProjectBrief(projectId);
-  if (notesDir) refreshPlanWatchers();
+  return { folder: !!folder, notesDir: !!notesDir };
+}
+
+/**
+ * A folder of the project moved on disk (git worktree move): carry its row,
+ * and the default and track cwds that pointed inside it, to the new path.
+ * Sessions keep the cwd they ran in; only what starts new sessions moves.
+ */
+async function moveFolderPath(projectId, fromPath, toPath) {
+  if (!db.getProject(projectId)) return { error: 'Project not found' };
+  const from = path.resolve(String(fromPath || ''));
+  const to = path.resolve(String(toPath || ''));
+  if (from === to) return { ok: true, moved: false, project: loadProjectNode(projectId) };
+  const moved = moveFolderRows(projectId, from, to);
+  if (moved.folder || moved.notesDir) await syncProjectBrief(projectId);
+  if (moved.notesDir) refreshPlanWatchers();
   notifyRendererProjectsChanged();
-  return { ok: true, moved: !!folder, project: loadProjectNode(projectId) };
+  return { ok: true, moved: moved.folder, project: loadProjectNode(projectId) };
 }
 
 // --- Launch context ---
@@ -2116,6 +2313,7 @@ module.exports = {
   initPlanWatch, refreshPlanWatchers, stopPlanWatchers,
   listTemplates, templatesRoot, renderTemplateText, editPlanItem,
   listEnvFiles, defaultEnvSelection, copyEnvFiles,
+  notesFolderPreview, setNotesFolder,
   registerWorktreeFolder, moveFolderPath, realOrResolved, isInside,
   createTrack, updateTrack, deleteTrack,
   listSchedules, createSchedule, updateSchedule, deleteSchedule, resolveScheduleLaunch, resolveScheduleContext,

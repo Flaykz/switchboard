@@ -67,8 +67,10 @@ function appendedText(content) {
  * What adding the reference would do:
  * { ok, done, files: [{ name, action: 'append' | 'create' | 'done', added, seen }] }.
  * `seen` is the file's text (null: no file), to hand back to addReference.
+ * instructionsPlanned: instructions.md is about to be written (preview made
+ * before the notes move there), so its absence is not a refusal.
  */
-function referencePreview(project, folders) {
+function referencePreview(project, folders, { instructionsPlanned = false } = {}) {
   if (!project.notesDir) return { ok: false, error: 'This project keeps its notes in its own folder' };
   const unavailable = projectNotes.notesError(project, folders);
   if (unavailable) return { ok: false, error: unavailable };
@@ -92,7 +94,7 @@ function referencePreview(project, folders) {
   if (!done) {
     const instructions = instructionsStatus(project, folders);
     if (!instructions.ok) return instructions;
-    if (instructions.state === 'missing') {
+    if (instructions.state === 'missing' && !instructionsPlanned) {
       return { ok: false, code: 'NO_INSTRUCTIONS', error: 'Create instructions.md first: the reference would point to nothing.' };
     }
   }

@@ -39,6 +39,17 @@ function lstatOrNull(p) {
   }
 }
 
+/**
+ * The given files of a notes folder: { name, exists, isFile }. A link or a
+ * folder under a note's name exists but is not one.
+ */
+function notesFiles(dir, names) {
+  return names.map(name => {
+    const stat = lstatOrNull(path.join(dir, name));
+    return { name, exists: !!stat, isFile: !!stat?.isFile() };
+  });
+}
+
 /** The checkout holding dir: the closest folder with a .git entry, or null. */
 function repoTop(dir) {
   for (let current = dir; ; current = path.dirname(current)) {
@@ -150,4 +161,4 @@ function prepareSharedWrite(project, folders, name) {
   return prepareNoteWrite(project, folders, name, resolveShared);
 }
 
-module.exports = { notesDirIn, notesCarrier, notesDirError, notesError, resolveNote, prepareNoteWrite, resolveShared, prepareSharedWrite, repoTop, within, samePath };
+module.exports = { notesFiles, notesDirIn, notesCarrier, notesDirError, notesError, resolveNote, prepareNoteWrite, resolveShared, prepareSharedWrite, repoTop, within, samePath };

@@ -2013,6 +2013,331 @@ test('creating a project keeps an existing instructions.md, and reports one it c
     const refused = await projects.createProject({ name: 'Blocked', folders: [{ path: blocked }], notesFolder: blocked });
     assert.equal(refused.ok, true);
     assert.equal(t.db.rows.projects.length, 2);
-    assert.match(refused.errors.join(), /instructions\.md: .*not a regular file/);
+    assert.match(refused.notesErrors.join(), /instructions\.md: .*not a regular file/);
+    assert.deepEqual(refused.errors, []);
   } finally { rm(repo); rm(blocked); t.cleanup(); }
+});
+
+// --- Changing where the notes are kept ---
+
+const noGit = { skip: !haveGit && 'git not installed' };
+
+/** A repository that already holds a plan and todos, with fixed bytes. */
+function repoWithNotes() {
+  const repo = makeRepo();
+  const dir = path.join(repo, 'docs', 'switchboard');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plan.md'), 'their plan\r\n');
+  fs.writeFileSync(path.join(dir, 'todos.md'), '- [ ] theirs\r\n');
+  fs.writeFileSync(path.join(dir, 'instructions.md'), 'their rules\r\n');
+  return { repo, dir };
+}
+
+/** Every file below dir with its bytes. */
+function snapshot(dir) {
+  if (!fs.existsSync(dir)) return null;
+  return Object.fromEntries(fs.readdirSync(dir).sort().map(name => [name, fs.readFileSync(path.join(dir, name)).toString('hex')]));
+}
+
+const briefOf = (project, file = 'CLAUDE.md') => fs.readFileSync(path.join(project.root, file), 'utf8');
+
+test('setNotesFolder: a moved repository replaces the old folder, cwds follow, watching restarts', noGit, async () => {
+  const t = setup();
+  const parent = tmpDir('switchboard-relocated-');
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    projects.appendPlanItem(project.id, 'todos', 'travels');
+    fs.mkdirSync(path.join(repo, 'sub'));
+    projects.updateProject(project.id, { defaultCwd: path.join(repo, 'sub') });
+    const { track } = projects.createTrack(project.id, { name: 'T', cwd: repo });
+    const watch = watchPlans();
+    const to = path.join(parent, 'moved');
+    fs.renameSync(repo, to);
+    const bytes = snapshot(path.join(to, 'docs', 'switchboard'));
+    // What the page offers the replacement on.
+    assert.equal(projects.updateProject(project.id, {}).project.notesCarrierMissing, true);
+
+    const result = await projects.setNotesFolder(project.id, { folder: to, expected: dir, replaceMissing: true });
+    const next = path.join(to, 'docs', 'switchboard');
+    assert.deepEqual([result.ok, result.warnings], [true, []]);
+    assert.equal(result.project.notesDir, next);
+    assert.equal(result.project.notesError, null);
+    assert.equal(result.project.notesCarrierMissing, false);
+    assert.equal(result.project.defaultCwd, path.join(to, 'sub'));
+    assert.equal(t.db.getTrack(track.id).cwd, to);
+    assert.deepEqual(result.project.folders.map(f => [f.path, f.mode]), [[to, 'in-place']]);
+    assert.ok(briefOf(project).includes(path.join(next, 'plan.md')));
+    assert.ok(!briefOf(project).includes(dir));
+    assert.deepEqual(snapshot(next), bytes);
+    assert.ok(!fs.existsSync(repo));
+    assert.ok(watch.events.some(([channel, id]) => channel === 'project-plan-changed' && id === project.id));
+
+    await settle(200);
+    fs.writeFileSync(path.join(next, 'todos.md'), '- [ ] edited after the move\n');
+    await watch.next();
+
+    const replay = await projects.setNotesFolder(project.id, { folder: to, expected: dir, replaceMissing: true });
+    assert.deepEqual([replay.ok, replay.unchanged], [true, true]);
+  } finally { projects.stopPlanWatchers(); rm(parent); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('setNotesFolder: a moved repository already attached keeps its own row', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    await projects.attachFolder(project.id, { path: target.repo });
+    const row = t.db.listProjectFolders(project.id).find(f => f.path === target.repo);
+    row.sourcePath = 'kept';
+    rm(repo);
+    const result = await projects.setNotesFolder(project.id, { folder: target.repo, expected: dir, replaceMissing: true });
+    assert.equal(result.ok, true);
+    assert.deepEqual(t.db.listProjectFolders(project.id).map(f => [f.path, f.sourcePath, f.sortOrder]), [[target.repo, 'kept', 1]]);
+    assert.equal(result.project.notesDir, target.dir);
+  } finally { rm(target.repo); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('setNotesFolder refuses to replace a folder that is still there', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    const refused = await projects.setNotesFolder(project.id, { folder: target.repo, expected: dir, replaceMissing: true });
+    assert.equal(refused.code, 'OLD_PRESENT');
+    assert.equal(t.db.getProject(project.id).notesDir, dir);
+    assert.deepEqual(t.db.listProjectFolders(project.id).map(f => f.path), [repo]);
+  } finally { rm(target.repo); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('setNotesFolder: change to another repository, back to the root, files untouched', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    projects.appendPlanItem(project.id, 'todos', 'first repo');
+    const oldBytes = snapshot(dir);
+    const newBytes = snapshot(target.dir);
+    const watch = watchPlans();
+
+    // Not attached yet: attached in place, the old folder stays and can leave.
+    const changed = await projects.setNotesFolder(project.id, { folder: target.repo, expected: dir });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.project.notesDir, target.dir);
+    assert.deepEqual(changed.project.folders.map(f => [f.path, f.mode]), [[repo, 'in-place'], [target.repo, 'in-place']]);
+    assert.ok(briefOf(project).includes(path.join(target.dir, 'plan.md')));
+    assert.deepEqual(snapshot(target.dir), newBytes);
+    assert.deepEqual(snapshot(dir), oldBytes);
+    assert.equal((await projects.detachFolder(project.id, repo)).ok, true);
+
+    // The root has no notes: refused, unless an empty start is accepted.
+    const empty = await projects.setNotesFolder(project.id, { folder: null, expected: target.dir });
+    assert.equal(empty.code, 'NO_NOTES');
+    assert.equal(t.db.getProject(project.id).notesDir, target.dir);
+    const root = await projects.setNotesFolder(project.id, { folder: null, expected: target.dir, allowEmpty: true });
+    assert.equal(root.ok, true);
+    assert.equal(root.project.notesDir, null);
+    assert.equal(root.project.folders.length, 1, 'the repository stays attached');
+    assert.ok(briefOf(project).includes(path.join(project.root, 'plan.md')));
+    assert.ok(!briefOf(project).includes(target.dir));
+    assert.deepEqual(snapshot(target.dir), newBytes);
+    assert.ok(!fs.existsSync(path.join(project.root, 'plan.md')), 'nothing copied');
+    const replay = await projects.setNotesFolder(project.id, { folder: null, expected: target.dir });
+    assert.equal(replay.unchanged, true);
+
+    // The root watcher is running again.
+    await settle(200);
+    fs.writeFileSync(path.join(project.root, 'todos.md'), '- [ ] at the root\n');
+    await watch.next();
+  } finally { projects.stopPlanWatchers(); rm(target.repo); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('setNotesFolder: a target without notes writes nothing until accepted', noGit, async () => {
+  const t = setup();
+  const target = makeRepo();
+  try {
+    const { project } = await projects.createProject({ name: 'Root notes' });
+    const brief = briefOf(project);
+    const refused = await projects.setNotesFolder(project.id, { folder: target, expected: null });
+    assert.equal(refused.code, 'NO_NOTES');
+    assert.ok(!fs.existsSync(path.join(target, 'docs')));
+    assert.deepEqual(t.db.listProjectFolders(project.id), []);
+    assert.equal(briefOf(project), brief);
+    const accepted = await projects.setNotesFolder(project.id, { folder: target, expected: null, allowEmpty: true });
+    assert.equal(accepted.ok, true);
+    assert.deepEqual(fs.readdirSync(accepted.project.notesDir), ['instructions.md']);
+  } finally { rm(target); t.cleanup(); }
+});
+
+test('setNotesFolder: CHANGED when the row moved while the target was checked', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  const other = repoWithNotes();
+  let repo;
+  try {
+    let project, dir;
+    ({ repo, project, dir } = await repoProject(t));
+    assert.equal((await projects.setNotesFolder(project.id, { folder: target.repo, expected: null })).code, 'CHANGED');
+
+    // Another window writes between the call and the end of the git check.
+    const pending = projects.setNotesFolder(project.id, { folder: target.repo, expected: dir });
+    t.db.upsertProjectFolder({ projectId: project.id, path: other.repo, mode: 'in-place', sortOrder: 5 });
+    t.db.updateProject(project.id, { notesDir: other.dir });
+    assert.equal((await pending).code, 'CHANGED');
+    assert.equal(t.db.getProject(project.id).notesDir, other.dir);
+    assert.ok(!t.db.listProjectFolders(project.id).some(f => f.path === target.repo));
+
+    // Two concurrent changes from the same view: one wins, the other is told.
+    const [first, second] = await Promise.all([
+      projects.setNotesFolder(project.id, { folder: repo, expected: other.dir, allowEmpty: true }),
+      projects.setNotesFolder(project.id, { folder: target.repo, expected: other.dir }),
+    ]);
+    assert.deepEqual([first, second].map(r => r.code || 'ok').sort(), ['CHANGED', 'ok']);
+  } finally { rm(target.repo); rm(other.repo); if (repo) rm(repo); t.cleanup(); }
+});
+
+test('setNotesFolder refuses a worktree folder, a plain folder and a project that vanished', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  const plain = tmpDir('switchboard-plain-');
+  try {
+    const { project } = await projects.createProject({ name: 'Refusals' });
+    t.db.upsertProjectFolder({ projectId: project.id, path: target.repo, mode: 'worktree', sortOrder: 0 });
+    assert.equal((await projects.setNotesFolder(project.id, { folder: target.repo, expected: null })).code, 'WORKTREE');
+    assert.equal((await projects.notesFolderPreview({ folder: target.repo, projectId: project.id })).code, 'WORKTREE');
+    assert.match((await projects.setNotesFolder(project.id, { folder: plain, expected: null })).error, /not inside a git repository/);
+    assert.match((await projects.setNotesFolder(project.id, { folder: 'relative', expected: null })).error, /absolute/);
+    // Deleted while the target was being checked: nothing is written for it.
+    t.db.deleteProjectFolder(project.id, target.repo);
+    const pending = projects.setNotesFolder(project.id, { folder: target.repo, expected: null });
+    t.db.deleteProject(project.id);
+    assert.match((await pending).error, /not found/);
+    assert.deepEqual(t.db.listProjectFolders(project.id), []);
+  } finally { rm(target.repo); rm(plain); t.cleanup(); }
+});
+
+test('setNotesFolder refuses a folder inside an attached worktree', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  const links = tmpDir('switchboard-links-');
+  const sub = path.join(target.repo, 'sub');
+  try {
+    fs.mkdirSync(sub);
+    const link = path.join(links, 'link');
+    fs.symlinkSync(sub, link, 'junction');
+    const { project } = await projects.createProject({ name: 'Nested' });
+    const options = { expected: null, allowEmpty: true };
+
+    // The worktree is attached while the target is being checked.
+    const pending = projects.setNotesFolder(project.id, { folder: sub, ...options });
+    t.db.upsertProjectFolder({ projectId: project.id, path: target.repo, mode: 'worktree', sortOrder: 0 });
+    assert.equal((await pending).code, 'WORKTREE');
+
+    const spellings = [sub, link, ...(process.platform === 'win32' ? [sub.toUpperCase()] : [])];
+    for (const folder of spellings) {
+      assert.equal((await projects.setNotesFolder(project.id, { folder, ...options })).code, 'WORKTREE', folder);
+      assert.equal((await projects.notesFolderPreview({ folder, projectId: project.id })).code, 'WORKTREE', folder);
+    }
+    assert.equal(t.db.getProject(project.id).notesDir || null, null);
+    assert.deepEqual(t.db.listProjectFolders(project.id).map(f => f.path), [target.repo]);
+  } finally { rm(links); rm(target.repo); t.cleanup(); }
+});
+
+test('setNotesFolder reports instructions it could not write as warnings', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  try {
+    const { project } = await projects.createProject({ name: 'Warned' });
+    rm(path.join(target.dir, 'instructions.md'));
+    fs.mkdirSync(path.join(target.dir, 'instructions.md'));
+    // A folder where a brief file should be: it cannot be read or written.
+    rm(path.join(project.root, 'AGENTS.md'));
+    fs.mkdirSync(path.join(project.root, 'AGENTS.md'));
+    const result = await projects.setNotesFolder(project.id, { folder: target.repo, expected: null });
+    assert.equal(result.ok, true);
+    assert.equal(result.project.notesDir, target.dir);
+    assert.equal(result.warnings.length, 2);
+    assert.match(result.warnings[0], /^instructions\.md: .*not a regular file/);
+    assert.match(result.warnings[1], /^AGENTS\.md could not be updated/);
+    assert.ok(briefOf(project).includes(path.join(target.dir, 'plan.md')));
+  } finally { rm(target.repo); t.cleanup(); }
+});
+
+test('moveFolderPath: the same path changes nothing, an attached target keeps its row', async () => {
+  const t = setup();
+  const a = tmpDir('switchboard-a-');
+  const b = tmpDir('switchboard-b-');
+  try {
+    const { project } = await projects.createProject({ name: 'Move', folders: [{ path: a }, { path: b }] });
+    const before = JSON.stringify(t.db.rows);
+    assert.equal((await projects.moveFolderPath(project.id, a, a)).moved, false);
+    assert.equal(JSON.stringify(t.db.rows), before);
+    await projects.moveFolderPath(project.id, a, b);
+    assert.deepEqual(t.db.listProjectFolders(project.id).map(f => [f.path, f.sortOrder]), [[b, 1]]);
+  } finally { rm(a); rm(b); t.cleanup(); }
+});
+
+test('moveFolderPath: a moved worktree replaces a stale row at the target', async () => {
+  const t = setup();
+  const a = tmpDir('switchboard-a-');
+  const b = tmpDir('switchboard-b-');
+  try {
+    const { project } = await projects.createProject({ name: 'Stale', folders: [{ path: b }] });
+    t.db.upsertProjectFolder({ projectId: project.id, path: a, mode: 'worktree', sourcePath: 'source', branch: 'work', sortOrder: 1 });
+    await projects.moveFolderPath(project.id, a, b);
+    assert.deepEqual(
+      t.db.listProjectFolders(project.id).map(f => [f.path, f.mode, f.sourcePath, f.branch, f.sortOrder]),
+      [[b, 'worktree', 'source', 'work', 1]]);
+  } finally { rm(a); rm(b); t.cleanup(); }
+});
+
+test('moveFolderPath: worktrees made from the moved folder follow it', async () => {
+  const t = setup();
+  const repo = tmpDir('switchboard-source-');
+  const to = path.join(os.tmpdir(), `${path.basename(repo)}-moved`);
+  const trees = ['one', 'two', 'other'].map(name => tmpDir(`switchboard-tree-${name}-`));
+  try {
+    const { project } = await projects.createProject({ name: 'Sources', folders: [{ path: repo }] });
+    const sources = [repo, path.join(repo, 'nested'), `${repo}-sibling`];
+    trees.forEach((tree, i) => t.db.upsertProjectFolder({
+      projectId: project.id, path: tree, mode: 'worktree', sourcePath: sources[i], branch: `b${i}`, sortOrder: i + 1,
+    }));
+    await projects.moveFolderPath(project.id, repo, to);
+    assert.deepEqual(
+      t.db.listProjectFolders(project.id).map(f => [f.path, f.sourcePath || null, f.branch || null, f.sortOrder]),
+      [[to, null, null, 0], [trees[0], to, 'b0', 1], [trees[1], path.join(to, 'nested'), 'b1', 2], [trees[2], sources[2], 'b2', 3]]);
+  } finally { rm(repo); trees.forEach(rm); t.cleanup(); }
+});
+
+test('notesFolderPreview lists what is kept, created and left for later, without writing', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  const fresh = makeRepo();
+  try {
+    const kept = await projects.notesFolderPreview({ folder: target.repo });
+    assert.deepEqual([kept.ok, kept.notesDir, kept.hasNotes], [true, target.dir, true]);
+    assert.deepEqual(kept.files.map(f => [f.name, f.state]), [['plan.md', 'kept'], ['plan-tracker.md', 'later'], ['todos.md', 'kept'], ['instructions.md', 'kept']]);
+    assert.equal(kept.reference.ok, true);
+
+    const empty = await projects.notesFolderPreview({ folder: fresh });
+    assert.equal(empty.hasNotes, false);
+    assert.deepEqual(empty.files.map(f => f.state), ['later', 'later', 'later', 'created']);
+    assert.deepEqual(empty.reference.files.map(f => [f.name, f.action]), [['AGENTS.md', 'create'], ['CLAUDE.md', 'create']]);
+    assert.ok(!fs.existsSync(path.join(fresh, 'docs')));
+    assert.ok(!fs.existsSync(path.join(fresh, 'AGENTS.md')));
+
+    const { project } = await projects.createProject({ name: 'Previewed' });
+    projects.appendPlanItem(project.id, 'todos', 'x');
+    const root = await projects.notesFolderPreview({ folder: null, projectId: project.id });
+    assert.deepEqual([root.notesDir, root.hasNotes, root.reference], [null, true, null]);
+    assert.deepEqual(root.files.map(f => [f.name, f.state]), [['plan.md', 'later'], ['plan-tracker.md', 'later'], ['todos.md', 'kept']]);
+    assert.equal((await projects.notesFolderPreview({ folder: path.join(fresh, 'nope') })).ok, false);
+  } finally { rm(target.repo); rm(fresh); t.cleanup(); }
 });
