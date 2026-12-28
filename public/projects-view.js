@@ -1484,14 +1484,39 @@ function fileContent(project, name) { return projectsUi.files.get(fileKey(projec
 
 async function loadProjectFiles(project, { force = false } = {}) {
   const names = ['CLAUDE.md', 'plan.md', 'plan-tracker.md', 'todos.md'];
+  const dir = project.notesDir || null;
+  let reread = false;
   await Promise.all(names.map(async name => {
     const key = fileKey(project, name);
     const cached = projectsUi.files.get(key);
-    if (!force && cached && Date.now() - cached.at < 5000) return;
+    // An entry read from another notes folder is not this project's note.
+    if (!force && cached && (cached.dir === undefined || cached.dir === dir) && Date.now() - cached.at < 5000) return;
     let content = '';
-    try { content = await window.api.readMemory(project.root + '/' + name); } catch {}
-    projectsUi.files.set(key, { content: typeof content === 'string' ? content : '', at: Date.now() });
+    const entry = { dir };
+    try {
+      if (noteDir(project, name)) {
+        reread = true;
+        const note = await window.api.readProjectNote(project.id, name);
+        entry.error = note?.code === 'NOTES_UNAVAILABLE' ? note.error : null;
+        entry.gone = note?.code === 'ENOENT';
+        content = note?.ok ? note.content : '';
+      } else content = await window.api.readMemory(notesPath(project, name));
+    } catch {}
+    projectsUi.files.set(key, { ...entry, content: typeof content === 'string' ? content : '', at: Date.now() });
   }));
+  if (!dir) return;
+  const entries = names.filter(name => noteDir(project, name))
+    .map(name => projectsUi.files.get(fileKey(project, name))).filter(Boolean);
+  const error = entries.find(e => e.error)?.error || null;
+  if (error || reread) project.notesError = error;
+  if (!reread) return;
+  const absent = !error && entries.every(e => e.gone) && await probeNotesAbsent(project);
+  for (const e of entries) e.absent = absent;
+}
+
+/** True when the last read found no docs/switchboard in the repository. */
+function notesAbsent(project) {
+  return !!project.notesDir && !!projectsUi.files.get(fileKey(project, 'plan.md'))?.absent;
 }
 
 
@@ -1547,6 +1572,7 @@ async function toggleFileLine(project, name, lineNo, done) {
 }
 
 async function appendTodo(project, text) {
+  if (!await confirmNotesAdd(project)) return false;
   const result = await window.api.appendPlanItem(project.id, 'todos', text);
   if (result?.error) { alert(result.error); return false; }
   await loadProjectFiles(project, { force: true });
@@ -1555,11 +1581,122 @@ async function appendTodo(project, text) {
 
 /** Open one of the project's own files on the Files tab, in the page's editor. */
 function openProjectFileInEditor(project, name) {
+  openProjectPathInEditor(project, noteEntry(project, name));
+}
+
+/** The note a Files tab entry names, or undefined for any other file. */
+function noteNameOf(project, entry) {
+  return PROJECT_OWN_FILES.find(n => noteEntry(project, n) === entry);
+}
+
+/**
+ * The folder holding the notes can move (worktree move, or a change of where
+ * they are kept). Point the Files tab and its editor at the new paths. Unsaved
+ * text follows; a clean buffer that changes between the project folder and a
+ * repository is dropped, so the new file is read.
+ */
+function followNotesDir(project) {
   const state = filesState(project);
-  state.selected = name;
+  const first = state.notesDir === undefined;
+  const from = state.notesDir || null;
+  const to = project.notesDir || null;
+  state.notesDir = to;
+  if (first || from === to) return;
+  const old = { notesDir: from };
+  const moved = (entry) => {
+    const name = PROJECT_OWN_FILES.find(n => n !== 'memory.md' && noteEntry(old, n) === entry);
+    return name ? noteEntry(project, name) : entry;
+  };
+  const kindChanged = !from !== !to;
+  const previous = state.selected;
+  // Back in the project folder, restoring a missing note would create it.
+  state.selected = !to && moved(previous) !== previous ? null : moved(previous);
+  const ed = projectEditor;
+  if (ed?.projectId !== project.id || moved(ed.rel) === ed.rel) return;
+  if (kindChanged) {
+    if (sameNoteText(ed.panel.getContent(), ed.loaded)) {
+      ed.panel.destroy();
+      ed.projectId = null;
+      ed.rel = null;
+      return;
+    }
+    // The text is from another file: neither a reload nor a save may be silent.
+    ed.shared = true;
+    ed.foreign = !to;
+  }
+  // The editor keeps the file: it stays the selected one.
+  if (previous === ed.rel) state.selected = moved(ed.rel);
+  ed.rel = moved(ed.rel);
+  // Main resolves a relative path against the application's own folder.
+  ed.panel.relocate(`${project.name} · ${ed.rel}`, to ? ed.rel : `${project.root}/${ed.rel}`);
+}
+
+/** True for the entry of a note that the folder change moves. */
+function isMovableNoteEntry(entry) {
+  return ['plan.md', 'plan-tracker.md', 'todos.md'].includes(entry)
+    || (/^([a-z]:[\\/]|[\\/])/i.test(entry || '') && /[\\/]docs[\\/]switchboard[\\/](plan|plan-tracker|todos)\.md$/.test(entry));
+}
+
+/** Unsaved text a change of notes folder could lose: { name, isNote } or null. */
+function unsavedNotesText(project) {
+  const ed = projectEditor;
+  if (ed?.projectId !== project.id || !ed.rel) return null;
+  const isNote = isMovableNoteEntry(ed.rel);
+  // The brief is rewritten by a change of folder.
+  if (!isNote && !isBriefFile(ed.rel)) return null;
+  if (sameNoteText(ed.panel.getContent(), ed.loaded)) return null;
+  return { name: ed.rel.split(/[\\/]/).pop(), isNote };
+}
+
+/**
+ * The notes are now kept elsewhere: forget everything read from the old files.
+ * keepText leaves the editor to followNotesDir, which keeps its unsaved text.
+ */
+function settleNotesChange(projectId, { keepText = false, notesDir = null } = {}) {
+  for (const key of [...projectsUi.files.keys()]) {
+    if (key.startsWith(`${projectId}:`)) projectsUi.files.delete(key);
+  }
+  planTabState.delete(projectId);
+  const state = filesState({ id: projectId });
+  state.cache.clear();
+  if (keepText) return;
+  state.notesDir = notesDir;
+  state.createRequest = null;
+  state.openRequest = (state.openRequest || 0) + 1;
+  if (isMovableNoteEntry(state.selected)) state.selected = null;
+  const ed = projectEditor;
+  if (ed?.projectId === projectId && (isMovableNoteEntry(ed.rel) || isBriefFile(ed.rel))) {
+    ed.panel.destroy();
+    ed.projectId = null;
+    ed.rel = null;
+    ed.foreign = false;
+  }
+}
+
+function openNotesFolderDialog(project) {
+  return showNotesFolderDialog(project.id, {
+    api: window.api,
+    findProject: findTreeProject,
+    reload: () => loadProjects(),
+    running: (p) => projectSessionsAll(p).filter(s => isSessionRunning(s.sessionId)).length,
+    unsaved: unsavedNotesText,
+    save: () => saveProjectEditorFile(projectEditor.panel.filePath, projectEditor.panel.getContent()),
+    settle: settleNotesChange,
+  });
+}
+
+/** The same, for a path already relative to the project folder, or a note's full path. */
+function openProjectPathInEditor(project, rel) {
+  followNotesDir(project);
+  const state = filesState(project);
+  state.selected = rel;
   // A nested file only has a row in the tree once its folders are open.
-  const sep = name.includes('/') ? '/' : '\\';
-  const parts = name.split(sep);
+  const sep = rel.includes('/') ? '/' : '\\';
+  // A note kept in a repository is outside the tree: there is nothing to open.
+  const outside = noteNameOf(project, rel) && rel !== noteNameOf(project, rel);
+  const parts = outside ? [] : rel.split(sep);
+  // Asked for by the user: the only case where a missing one is created.
+  state.createRequest = outside ? rel : null;
   for (let i = 1; i < parts.length; i++) state.expanded.add(parts.slice(0, i).join(sep));
   setProjectTab(project, 'files');
   if (!projectViewer || projectViewer.style.display === 'none') showProjectOverview();
@@ -1590,6 +1727,9 @@ async function loadProjectPlan(project) {
   try { result = await window.api.getProjectPlan(project.id); } catch (err) { result = { error: err.message }; }
   state.data = result?.ok ? result : null;
   state.error = result?.ok ? null : (result?.error || 'Could not read the plan');
+  const data = state.data;
+  state.absent = !!project.notesDir && !!data && !data.notesError && !data.hasPlan && !data.hasTracker && !data.hasTodos
+    && await probeNotesAbsent(project);
   return state;
 }
 
@@ -1619,7 +1759,7 @@ function phasePrompt(data, phase) {
 }
 
 function todoPrompt(data, item) {
-  return `Work on this todo from ${data.todosPath}:\n\n${item.text}\n\nWhen it is done, tick it in todos.md.`;
+  return `Work on this todo from ${data.todosPath}:\n\n${item.text}\n\nWhen it is done, tick it in ${data.todosPath}.`;
 }
 
 /** Claude / Codex rows that launch with a first prompt, filed under the item. */
@@ -1674,6 +1814,9 @@ function planSignature(state) {
   const data = state.data;
   if (!data) return 'error:' + (state.error || '');
   return JSON.stringify([
+    data.notesError,
+    state.absent,
+    data.trackerPath,
     (data.plan?.phases || []).map(p => [p.line, p.title, p.done, (p.items || []).map(i => [i.line, i.text, i.done])]),
     (data.todos || []).map(t => [t.line, t.text, t.done]),
     (data.links || []).map(l => [l.file, l.itemText, l.sessionId, l.kind]),
@@ -1707,6 +1850,13 @@ function renderPlanBody(project, body, state) {
   const open = todos.filter(t => !t.done);
   const doneTodos = todos.filter(t => t.done);
   const pct = plan.total ? Math.round((plan.done / plan.total) * 100) : 0;
+  const unavailable = data ? data.notesError : project.notesError;
+  if (unavailable) {
+    body.innerHTML = `<div class="ws-plan"><div class="ws-card ws-plan-card">${notesUnavailableHtml(unavailable)}</div></div>`;
+    body.querySelector('.ws-notes-locate').onclick = () => openNotesFolderDialog(project);
+    return;
+  }
+  const absent = state.absent ? escapeHtml(absentMessage(project)) : '';
 
   body.innerHTML = `
     <div class="ws-plan">
@@ -1739,6 +1889,8 @@ function renderPlanBody(project, body, state) {
   const phasesEl = body.querySelector('#ws-phases');
   if (state.error) {
     phasesEl.innerHTML = `<div class="ws-card-text muted">${escapeHtml(state.error)}</div>`;
+  } else if (absent) {
+    phasesEl.innerHTML = `<div class="ws-card-text muted">${absent}</div>`;
   } else if (!plan.total) {
     phasesEl.innerHTML = `<div class="ws-card-text muted">${data?.hasPlan
       ? 'plan.md is written, but plan-tracker.md has no phases yet. Ask a session to keep the tracker up to date, or add phases to it as "## Phase 1: …" headings with "- [ ]" items.'
@@ -1750,7 +1902,7 @@ function renderPlanBody(project, body, state) {
   const todosEl = body.querySelector('#ws-plan-todos');
   const shown = state.showDone ? todos : open;
   if (!shown.length) {
-    todosEl.innerHTML = `<div class="ws-card-text muted">${todos.length ? 'Everything is done.' : 'Nothing open. Any session can add to todos.md, or add one here.'}</div>`;
+    todosEl.innerHTML = `<div class="ws-card-text muted">${absent || (todos.length ? 'Everything is done.' : 'Nothing open. Any session can add to todos.md, or add one here.')}</div>`;
   }
   for (const item of shown) todosEl.appendChild(buildTodoRow(project, state, item));
 
@@ -1934,6 +2086,7 @@ window.api.onProjectPlanChanged?.((projectId) => {
   if (!project) return;
   // The cached plan is kept: renderPlanTab refetches and only redraws when the
   // plan or the todos actually moved, so the tab never blanks.
+  refreshEditorNote(project);
   loadProjectFiles(project, { force: true }).then(() => {
     if (selectedProject()?.id !== projectId || activeTab !== 'projects') return;
     if (projectsUi.working) { renderPanes(project); return; }
@@ -1975,6 +2128,13 @@ function ensureProjectEditor() {
   const panel = new ViewerPanel(host, {
     copyPath: true, copyContent: true, language: 'auto', storageKey: 'markdownPreviewMode',
     onSave: (filePath, content) => saveProjectEditorFile(filePath, content),
+    // A repository note rewritten on disk must not replace unsaved edits.
+    acceptReload: (_filePath, disk, buffer) => {
+      if (projectEditor.shared) return adoptDiskText(disk, buffer);
+      // The buffer takes the disk's text: it has nothing unsaved.
+      projectEditor.loaded = disk;
+      return true;
+    },
   });
   projectEditor = { host, panel, projectId: null, rel: null };
   return projectEditor;
@@ -1988,11 +2148,31 @@ async function saveProjectEditorFile(filePath, content) {
   const ed = projectEditor;
   const project = ed ? findTreeProject(ed.projectId) : null;
   if (!project) return { ok: false };
+  followNotesDir(project);
+  const rel = ed.rel;
+  // Dropped by followNotesDir: it had nothing unsaved.
+  if (!rel) return { ok: false };
+  const foreign = ed.foreign && noteNameOf(project, rel);
+  if (foreign && !confirm(`The plan and todos folder changed. Replace ${foreign} in its new place with your text?`)) return { ok: false };
   let result;
   if (isBriefFile(ed.rel)) {
     result = await window.api.saveProjectBrief(project.id, content);
   } else {
-    result = await window.api.saveFileForPanel(filePath, content);
+    const note = noteNameOf(project, ed.rel);
+    if (note && noteDir(project, note)) {
+      result = await window.api.saveProjectNote(project.id, note, content, ed.loaded);
+      if (result?.code === 'NOTE_CONFLICT') {
+        // Declined: nothing is written and the text stays in the editor.
+        if (!confirm(`${result.error}\n\nOverwrite it with your text?`)) return { ok: false };
+        result = await window.api.saveProjectNote(project.id, note, content, result.disk);
+      }
+    } else {
+      // Kept text may land where the note does not exist yet, which a plain
+      // save refuses. Creating never overwrites one that does.
+      const created = foreign ? await window.api.createProjectFile(project.id, foreign, content) : null;
+      if (created?.error || created?.created) result = created;
+      else result = await window.api.saveFileForPanel(filePath, content);
+    }
   }
   if (!result || result.error || result.ok === false) {
     alert(result?.error || 'Could not save the file.');
@@ -2004,38 +2184,51 @@ async function saveProjectEditorFile(filePath, content) {
     ed.panel.open(`${project.name} · ${ed.rel}`, filePath, result.content);
   }
   const saved = isBriefFile(ed.rel) && typeof result.content === 'string' ? result.content : content;
-  if (['CLAUDE.md', 'plan.md', 'plan-tracker.md', 'todos.md'].includes(ed.rel)) {
-    projectsUi.files.set(fileKey(project, ed.rel), { content: saved, at: Date.now() });
+  if (ed.projectId === project.id && ed.rel === rel) { ed.loaded = saved; ed.foreign = false; }
+  // The cache is keyed by file name; the editor holds a path.
+  const name = ['CLAUDE.md', 'plan.md', 'plan-tracker.md', 'todos.md'].find(n => noteEntry(project, n) === ed.rel);
+  if (name) {
+    projectsUi.files.set(fileKey(project, name), { content: saved, at: Date.now() });
     renderPlanMeta(project);
   }
   return { ok: true };
 }
 
 async function openFileInProjectEditor(project, rel, { allowExternal = false } = {}) {
+  followNotesDir(project);
   const state = filesState(project);
+  if (state.createRequest !== rel) state.createRequest = null;
   state.selected = rel;
   const request = state.openRequest = (state.openRequest || 0) + 1;
   const host = projectViewer?.querySelector('#ws-editor');
   if (!host) return;
   projectViewer.querySelectorAll('.ws-file-row').forEach(r => r.classList.toggle('selected', r.dataset.rel === rel));
   const ed = ensureProjectEditor();
-  const filePath = project.root + '/' + rel;
+  const note = noteNameOf(project, rel);
+  // A note outside the project folder is read by name, not as a project file.
+  const outside = !!note && !!noteDir(project, note);
+  const filePath = outside ? rel : project.root + '/' + rel;
+  const read = () => (outside ? window.api.readProjectNote(project.id, note) : window.api.readProjectFile(project.root, rel));
   // Same file already open: keep the editor and whatever is typed in it.
-  if (ed.projectId === project.id && ed.rel === rel && ed.panel.filePath === filePath) {
+  if (ed.projectId === project.id && ed.rel === rel && ed.panel.filePath) {
+    state.createRequest = null;
     host.replaceChildren(ed.host);
     return;
   }
   let result;
-  try { result = await window.api.readProjectFile(project.root, rel); } catch (err) { result = { ok: false, error: err.message }; }
+  try { result = await read(); } catch (err) { result = { ok: false, error: err.message }; }
   // The project's own files are not made up front; opening one to write it
   // is the moment it comes into being.
-  if (!result?.ok && PROJECT_OWN_FILES.includes(rel)) {
-    const created = await window.api.createProjectFile(project.id, rel);
+  // A repository note may be gone because of a checkout: restoring the tab must
+  // not write one back.
+  if (!result?.ok && note && (!outside || (state.createRequest === rel && await confirmNotesAdd(project)))) {
+    const created = await window.api.createProjectFile(project.id, note);
     if (created?.ok) {
-      try { result = await window.api.readProjectFile(project.root, rel); } catch (err) { result = { ok: false, error: err.message }; }
+      try { result = await read(); } catch (err) { result = { ok: false, error: err.message }; }
       filesState(project).cache.clear();
     }
   }
+  if (state.openRequest === request) state.createRequest = null;
   if (state.openRequest !== request || !host.isConnected || selectedProject()?.id !== project.id) return;
   if (result?.code === 'PREVIEW_UNAVAILABLE') {
     // Restoring the Files tab must never launch another application.
@@ -2045,13 +2238,54 @@ async function openFileInProjectEditor(project, rel, { allowExternal = false } =
     return;
   }
   if (!result?.ok) {
-    host.innerHTML = `<div class="ws-editor-empty">${escapeHtml(result?.error || 'Could not open the file.')}</div>`;
+    const error = outside && result?.code === 'ENOENT'
+      ? `${note} does not exist in ${project.notesDir}.`
+      : result?.error || 'Could not open the file.';
+    host.innerHTML = `<div class="ws-editor-empty">${escapeHtml(error)}</div>`;
     return;
   }
   ed.projectId = project.id;
   ed.rel = rel;
+  ed.loaded = result.content;
+  ed.shared = outside;
+  ed.foreign = false;
   host.replaceChildren(ed.host);
   ed.panel.open(`${project.name} · ${rel}`, result.filePath || filePath, result.content, result);
+}
+
+/** Line endings apart, the editor only speaking LF. */
+function sameNoteText(a, b) {
+  return String(a ?? '').replace(/\r\n/g, '\n') === String(b ?? '').replace(/\r\n/g, '\n');
+}
+
+/**
+ * True when the editor's buffer may give way to a repository note's new text:
+ * it has no unsaved edits, or already says the same.
+ */
+function adoptDiskText(disk, buffer) {
+  const ed = projectEditor;
+  if (!sameNoteText(buffer, disk) && !sameNoteText(buffer, ed.loaded)) return false;
+  ed.loaded = disk;
+  return true;
+}
+
+/**
+ * A checkout replaces a note rather than rewriting it, which the editor's file
+ * watch misses. Show the new text, unless the buffer has unsaved edits.
+ */
+async function refreshEditorNote(project) {
+  const ed = projectEditor;
+  if (!ed || ed.projectId !== project.id) return;
+  followNotesDir(project);
+  const note = noteNameOf(project, ed.rel);
+  if (!note || !noteDir(project, note)) return;
+  const rel = ed.rel;
+  const result = await window.api.readProjectNote(project.id, note);
+  if (!result?.ok || ed.projectId !== project.id || ed.rel !== rel) return;
+  const buffer = ed.panel.getContent();
+  if (adoptDiskText(result.content, buffer) && !sameNoteText(buffer, result.content)) {
+    ed.panel.open(`${project.name} · ${rel}`, result.filePath, result.content, result);
+  }
 }
 
 async function listProjectDir(project, state, rel) {
@@ -2079,7 +2313,7 @@ async function applyProjectFileAction(change) {
     state.expanded = new Set([...state.expanded].map(rel => remapFileActionRelative(project.root, rel, change)).filter(Boolean));
     for (const key of projectsUi.files.keys()) {
       if (!key.startsWith(projectId + ':')) continue;
-      const rel = key.slice(projectId.length + 1);
+      const rel = noteEntry(project, key.slice(projectId.length + 1));
       if (remapFileActionRelative(project.root, rel, change) !== rel) projectsUi.files.delete(key);
     }
   }
@@ -2186,18 +2420,34 @@ function bindFilesDivider(project, container) {
 
 async function renderFilesTab(project, body) {
   body.classList.add('ws-body--files');
+  const notes = notesFilesModel(project, notesAbsent(project));
   body.innerHTML = `
     <div class="ws-files">
       <div class="ws-files-side">
         <div class="ws-files-head"><span class="ws-card-title">Project folder</span><span class="ws-flex"></span><button type="button" class="ws-ghost ws-files-action" id="ws-files-open" title="Open folder" aria-label="Open folder">${PICONS.open(14)}</button><button type="button" class="ws-ghost ws-files-action" id="ws-files-refresh" title="Refresh files" aria-label="Refresh files">${PICONS.refresh(14)}</button></div>
+        ${notes ? notesFilesHtml(notes) : ''}
         <div class="ws-files-list" id="ws-files-list"></div>
-        <div class="ws-help ws-files-hint">CLAUDE.md is the brief every session reads. The agent creates plan.md, plan-tracker.md, todos.md and memory.md when it needs them. Attached repositories are not listed here.</div>
+        <div class="ws-help ws-files-hint">${filesHint(project)}</div>
       </div>
       <div class="ws-files-divider" role="separator" aria-label="Resize file tree" aria-orientation="vertical" tabindex="0"></div>
       <div class="ws-editor" id="ws-editor"><div class="ws-editor-empty">Pick a file to read or edit it here.</div></div>
     </div>`;
   const state = filesState(project);
   bindFilesDivider(project, body.querySelector('.ws-files'));
+  if (notes) {
+    body.querySelector('#ws-files-notes').onclick = (e) => {
+      if (e.target.closest('.ws-notes-locate')) { openNotesFolderDialog(project); return; }
+      const name = e.target.closest('[data-note]')?.dataset.note;
+      if (name) openProjectFileInEditor(project, name);
+    };
+    // The tab may be drawn before the notes were read.
+    if (!notes.unavailable && !notes.message) {
+      probeNotesAbsent(project).then((absent) => {
+        const block = body.querySelector('#ws-files-notes');
+        if (absent && block?.isConnected) block.insertAdjacentHTML('beforeend', `<div class="ws-card-text muted">${escapeHtml(absentMessage(project))}</div>`);
+      });
+    }
+  }
   const list = body.querySelector('#ws-files-list');
   body.querySelector('#ws-files-open').onclick = async () => {
     const result = await window.api.openPath(project.root);
@@ -2208,6 +2458,7 @@ async function renderFilesTab(project, body) {
     await renderFileTree(project, list, state);
   };
   await renderFileTree(project, list, state);
+  followNotesDir(project);
   if (state.selected && selectedProject()?.id === project.id) await openFileInProjectEditor(project, state.selected);
 }
 
@@ -2317,7 +2568,7 @@ function bindRecentFilesCard(project, side) {
   if (!list) return;
   side.querySelector('#ws-recent-files-all').onclick = () => { setProjectTab(project, 'files'); renderOverview(); };
   const bindRows = () => list.querySelectorAll('.ws-recent-file').forEach(row => {
-    row.onclick = () => openProjectFileInEditor(project, row.dataset.rel);
+    row.onclick = () => openProjectPathInEditor(project, row.dataset.rel);
   });
   bindRows();
   loadRecentFiles(project).then(() => {
@@ -2339,19 +2590,21 @@ function renderSideCards(project, side) {
   const pct = plan.phases.length ? Math.round((plan.done / plan.phases.length) * 100) : 0;
   const addedFiles = project.addedFiles || [];
 
-  side.innerHTML = `
+  const absent = notesAbsent(project) ? escapeHtml(absentMessage(project)) : '';
+  const planCards = project.notesError ? `<div class="ws-card">${notesUnavailableHtml(project.notesError)}</div>` : `
     <div class="ws-card">
       <div class="ws-card-h"><span class="ws-card-title">Plan</span><span class="ws-card-meta">${plan.phases.length ? `${plan.done} of ${plan.phases.length} phases` : ''}</span><span class="ws-flex"></span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-plan-tracker" title="plan-tracker.md: the phases Switchboard reads">Tracker</button><button type="button" class="ws-ghost ws-ghost--sm" id="ws-plan-open" title="plan.md: the plan as written">Open</button></div>
       ${plan.phases.length ? `
         <div class="ws-progress"><div class="ws-progress-fill" style="width:${pct}%"></div></div>
         <div class="ws-card-row">${plan.next ? `${stateDot('', 'proj-dot--next')}<span class="ws-card-strong">Next: ${escapeHtml(plan.next.title)}</span>` : `${stateDot('', 'proj-dot--done')}<span class="ws-card-strong">Every phase is done</span>`}</div>`
-        : `<div class="ws-card-text muted">${planWritten ? 'A plan is written, but plan-tracker.md has no phases yet. Ask a session to keep the tracker up to date.' : 'No plan yet. Ask a session for one: it writes plan.md and keeps the phases in plan-tracker.md.'}</div>`}
+        : `<div class="ws-card-text muted">${absent || (planWritten ? 'A plan is written, but plan-tracker.md has no phases yet. Ask a session to keep the tracker up to date.' : 'No plan yet. Ask a session for one: it writes plan.md and keeps the phases in plan-tracker.md.')}</div>`}
     </div>
     <div class="ws-card">
       <div class="ws-card-h"><span class="ws-card-title">Todos</span><span class="ws-card-meta">${open.length ? `${open.length} open` : ''}${doneTodos ? ` · ${doneTodos} done` : ''}</span><span class="ws-flex"></span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-todo-add">${PICONS.plus(11)}<span>Add</span></button></div>
-      <div id="ws-todos">${open.length ? open.slice(0, 8).map(t => `<div class="ws-todo" data-line="${t.line}"><input type="checkbox" data-line="${t.line}" title="Mark done"><span class="ws-todo-text" title="Double-click to edit">${escapeHtml(t.text)}</span><button type="button" class="ws-item-start" data-line="${t.line}" title="Start a session on this todo">${PICONS.play(10)}</button></div>`).join('') : '<div class="ws-card-text muted">Nothing open. Any session can add to todos.md.</div>'}${open.length > 8 ? `<button type="button" class="ws-ghost ws-ghost--muted" id="ws-todo-more">+ ${open.length - 8} more</button>` : ''}</div>
+      <div id="ws-todos">${open.length ? open.slice(0, 8).map(t => `<div class="ws-todo" data-line="${t.line}"><input type="checkbox" data-line="${t.line}" title="Mark done"><span class="ws-todo-text" title="Double-click to edit">${escapeHtml(t.text)}</span><button type="button" class="ws-item-start" data-line="${t.line}" title="Start a session on this todo">${PICONS.play(10)}</button></div>`).join('') : `<div class="ws-card-text muted">${absent || 'Nothing open. Any session can add to todos.md.'}</div>`}${open.length > 8 ? `<button type="button" class="ws-ghost ws-ghost--muted" id="ws-todo-more">+ ${open.length - 8} more</button>` : ''}</div>
       <div class="ws-card-hint">Any session can add here. Try "add a todo: …" in a session of this project.</div>
-    </div>
+    </div>`;
+  side.innerHTML = `${planCards}
     <div class="ws-card ws-recent-files-card">
       <div class="ws-card-h"><span class="ws-card-title">Recent Files</span><span class="ws-flex"></span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-recent-files-all" title="Every file in the project folder">All files</button></div>
       <div class="ws-recent-list" id="ws-recent-files">${recentFilesHtml(project)}</div>
@@ -2378,11 +2631,17 @@ function renderSideCards(project, side) {
         </div>`).join('')}</div>` : ''}
     </div>`;
 
-  side.querySelector('#ws-plan-open').onclick = () => openProjectFileInEditor(project, 'plan.md');
-  side.querySelector('#ws-plan-tracker').onclick = () => openProjectFileInEditor(project, 'plan-tracker.md');
+  if (project.notesError) side.querySelector('.ws-notes-locate').onclick = () => openNotesFolderDialog(project);
+  else bindPlanCards(project, side, open);
   side.querySelector('#ws-folders-add').onclick = () => attachFolderAsk(project);
   bindAddedFilesCard(project, side);
   bindRecentFilesCard(project, side);
+}
+
+/** The Plan and Todos cards of the Overview. open: the todos they list. */
+function bindPlanCards(project, side, open) {
+  side.querySelector('#ws-plan-open').onclick = () => openProjectFileInEditor(project, 'plan.md');
+  side.querySelector('#ws-plan-tracker').onclick = () => openProjectFileInEditor(project, 'plan-tracker.md');
   side.querySelectorAll('.ws-todo input').forEach(box => {
     box.onchange = async () => {
       box.disabled = true;
@@ -2404,7 +2663,7 @@ function renderSideCards(project, side) {
       e.stopPropagation();
       const item = open.find(t => t.line === Number(btn.dataset.line));
       if (!item) return;
-      const todosPath = project.root + '/todos.md';
+      const todosPath = notesPath(project, 'todos.md');
       showStartItemMenu(project, 'todos', item.text, todoPrompt({ todosPath }, item), btn);
     };
   });
@@ -2424,6 +2683,7 @@ function renderSideCards(project, side) {
       if (!text) return;
       input.disabled = true;
       if (await appendTodo(project, text)) renderSideCards(project, side);
+      else input.disabled = false;
     };
     list.prepend(input);
     input.focus();
@@ -2443,13 +2703,18 @@ function renderSettings(project, body) {
           <div class="ws-row-v"><input type="text" class="ws-input" id="ws-set-name" value="${escapeHtml(project.name)}" spellcheck="false"><span class="ws-saved" id="ws-set-name-saved">${PICONS.check(11)}<span>Saved</span></span></div>
         </div>
         <div class="ws-row">
-          <div class="ws-row-k"><b>Project folder</b><span>The brief, plan and todos live here.</span></div>
+          <div class="ws-row-k"><b>Project folder</b><span>${project.notesDir ? 'The brief and memory live here.' : 'The brief, plan and todos live here.'}</span></div>
           <div class="ws-row-v"><span class="mono ws-path ws-path--clip" title="${escapeHtml(project.root)}">${escapeHtml(shortPathLabel(project.root))}</span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-open">${PICONS.open(12)}<span>Open</span></button></div>
+        </div>
+        <div class="ws-row">
+          <div class="ws-row-k"><b>Plan and todos</b><span id="ws-set-notes-state"></span></div>
+          <div class="ws-row-v" id="ws-set-notes"></div>
         </div>
         <div class="ws-row">
           <div class="ws-row-k"><b>Sessions start in</b><span>A track can pick its own.</span></div>
           <div class="ws-row-v" id="ws-set-cwd"></div>
         </div>
+        ${project.notesDir ? agentInstructionsRowHtml() : ''}
       </div>
 
       <div class="ws-sec"><span>Folders</span><button type="button" class="ws-ghost ws-ghost--sm ws-ghost--accent" id="ws-set-attach">${PICONS.plus(11)}<span>Attach folder…</span></button></div>
@@ -2493,6 +2758,8 @@ function renderSettings(project, body) {
   nameInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); nameInput.blur(); } };
   nameInput.onblur = saveName;
   q('#ws-set-open').onclick = () => window.api.openPath(project.root);
+  if (project.notesDir) loadAgentInstructionsRow(project, q('#ws-set-agents'));
+  renderNotesSettingsRow(project, q('#ws-set-notes'), q('#ws-set-notes-state'));
 
   q('#ws-set-cwd').appendChild(buildCwdField(project, project.defaultCwd, `Project folder (${pathBasename(project.root)})`, [], async (defaultCwd) => {
     const result = await window.api.updateProject(project.id, { defaultCwd });
@@ -2559,6 +2826,42 @@ function renderSettings(project, body) {
     const el = flash.id ? q('#' + CSS.escape(flash.id)) : null;
     if (el) showSavedFlash(el, flash.until - Date.now());
   }
+}
+
+function renderNotesSettingsRow(project, value, stateEl) {
+  let model = notesSettingsModel(project, notesAbsent(project));
+  value.innerHTML = `<span class="mono ws-path ws-path--clip" title="${escapeAttr(model.path)}">${escapeHtml(shortPathLabel(model.path))}</span>` +
+    `<button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-notes-open">${PICONS.open(12)}<span>Open</span></button>` +
+    `<button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-notes-change">Change…</button>`;
+  stateEl.textContent = model.state;
+  value.querySelector('#ws-set-notes-open').onclick = async () => {
+    if (model.warning) { alert(model.warning); return; }
+    const result = await window.api.openPath(model.path);
+    if (result?.error) alert(result.error);
+  };
+  value.querySelector('#ws-set-notes-change').onclick = () => openNotesFolderDialog(project);
+  probeNotesAbsent(project).then(absent => {
+    if (!stateEl.isConnected) return;
+    model = notesSettingsModel(project, absent);
+    stateEl.textContent = model.state;
+  });
+}
+
+/** The one state shown instead of the plan and todos when they cannot be read. */
+function notesUnavailableHtml(error) {
+  return `<div class="ws-card-text muted">${escapeHtml(error)}</div>` +
+    '<button type="button" class="ws-ghost ws-ghost--sm ws-ghost--accent ws-notes-locate">Locate notes…</button>';
+}
+
+/** "Plan and todos" above the Files tree, for notes kept in a repository. */
+function notesFilesHtml(model) {
+  return `<div class="ws-files-notes" id="ws-files-notes">
+          <span class="ws-card-title">Plan and todos</span>
+          <div class="ws-files-notes-path mono" title="${escapeAttr(model.path)}">${escapeHtml(model.path)}</div>
+          ${model.unavailable ? notesUnavailableHtml(model.message)
+    : (model.message ? `<div class="ws-card-text muted">${escapeHtml(model.message)}</div>` : '') +
+      model.files.map(name => `<div class="ws-files-note"><span class="ws-file-name">${name}</span><button type="button" class="ws-ghost ws-ghost--sm" data-note="${name}">Open</button></div>`).join('')}
+        </div>`;
 }
 
 /** Show a "Saved" mark for a moment. Remembered by id, since a save re-renders the tab. */
@@ -2922,8 +3225,14 @@ function renderPanes(project) {
   foot.innerHTML = `
     <div class="pane-foot-row" id="pane-plan" title="Open plan-tracker.md"><span>Plan</span><div class="ws-progress ws-progress--sm"><div class="ws-progress-fill" style="width:${pct}%"></div></div><span>${plan.phases.length ? `${plan.done}/${plan.phases.length}` : '—'}</span></div>
     <div class="pane-foot-row" id="pane-todos" title="Open todos.md"><span>Todos</span><span class="ws-flex"></span><span><b>${open}</b> open</span></div>`;
-  foot.querySelector('#pane-plan').onclick = () => openProjectFileInEditor(project, 'plan-tracker.md');
-  foot.querySelector('#pane-todos').onclick = () => openProjectFileInEditor(project, 'todos.md');
+  if (project.notesError) {
+    foot.innerHTML = '<div class="pane-foot-row" id="pane-notes"><span>Notes not found</span><span class="ws-flex"></span><span>Locate notes…</span></div>';
+    foot.querySelector('#pane-notes').title = project.notesError;
+    foot.querySelector('#pane-notes').onclick = () => openNotesFolderDialog(project);
+  } else {
+    foot.querySelector('#pane-plan').onclick = () => openProjectFileInEditor(project, 'plan-tracker.md');
+    foot.querySelector('#pane-todos').onclick = () => openProjectFileInEditor(project, 'todos.md');
+  }
   pane.appendChild(foot);
 
   projectPanes.replaceChildren(pane);
@@ -3844,6 +4153,11 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
         </div>
         <div class="np-help" id="np-branch-help"></div>
       </div>
+      <label class="new-project-label" for="np-notes">Plan and todos</label>
+      <select class="ws-select" id="np-notes"></select>
+      <div class="np-help" id="np-notes-help"></div>
+      <div class="notes-preview" id="np-notes-preview"></div>
+      <div class="notes-reference" id="np-notes-ref"></div>
       <div class="add-project-error" id="np-error"></div>
       <div class="add-project-actions">
         <button class="add-project-cancel-btn" type="button">Cancel</button>
@@ -3866,6 +4180,14 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
   const errorEl = q('#np-error');
   const previewEl = q('#np-preview');
   const createBtn = q('.add-project-add-btn');
+  const notesSelect = q('#np-notes');
+  const notesHelp = q('#np-notes-help');
+  const notesPreviewEl = q('#np-notes-preview');
+  const notesRefEl = q('#np-notes-ref');
+  let notesFolder = ''; // '' keeps the plan and todos in the project folder
+  let addReference = false;
+  let creating = false;
+  const notes = createNotesPreview({ onChange: renderNotes });
 
   // mode is null until the folder is known: a plain folder becomes in-place on
   // its own, a repository asks. A caller may decide up front with f.mode.
@@ -4024,9 +4346,42 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
       foldersEl.appendChild(row);
     }
     renderBranchLine();
+    renderNotesSelect();
+    updateCreateButton();
+  }
+
+  function updateCreateButton() {
     const undecided = folders.some(f => f.mode === null && f.git?.git === true);
-    createBtn.disabled = undecided;
-    createBtn.title = undecided ? 'Choose how to work in each repository first.' : '';
+    createBtn.disabled = creating || undecided || notes.state.loading;
+    createBtn.title = undecided ? 'Choose how to work in each repository first.'
+      : notes.state.loading ? 'Checking the plan and todos folder…' : '';
+  }
+
+  function renderNotesSelect() {
+    const options = notesFolderOptions(folders);
+    // The chosen folder was removed, or is no longer used in place.
+    if (!options.some(o => o.value === notesFolder)) chooseNotesFolder('');
+    notesSelect.replaceChildren(...options.map(o => Object.assign(document.createElement('option'), { value: o.value, textContent: o.label })));
+    notesSelect.value = notesFolder;
+    notesHelp.textContent = notesFolder
+      ? 'Kept in docs/switchboard of the repository, to be versioned with it.'
+      : options.length > 1
+        ? 'Kept in the project folder, on this machine only.'
+        : 'Kept in the project folder. Add a git repository, used as it is, to keep them there.';
+  }
+
+  function chooseNotesFolder(folderPath) {
+    notesFolder = folderPath;
+    // The box was ticked for the files of another folder.
+    addReference = false;
+    if (folderPath) notes.load({ folder: folderPath });
+    else notes.clear();
+  }
+
+  function renderNotes(state) {
+    renderNotesPreview(notesPreviewEl, state);
+    renderReferenceOption(notesRefEl, state.result?.reference, addReference, (checked) => { addReference = checked; });
+    updateCreateButton();
   }
 
   function renderPreview() {
@@ -4038,7 +4393,9 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
       `<span class="np-tree-root">${escapeHtml(shortPath(root))}/${escapeHtml(s)}/</span>`,
       `<span class="np-tree-item">CLAUDE.md <em>· the brief, read by every session</em></span>`,
       `<span class="np-tree-item">AGENTS.md <em>· the same brief, for Codex</em></span>`,
-      `<span class="np-tree-item">plan.md <em>· todos.md · when a session needs them</em></span>`,
+      notesFolder
+        ? `<span class="np-tree-item">memory.md <em>· when a session needs it</em></span>`
+        : `<span class="np-tree-item">plan.md <em>· todos.md · when a session needs them</em></span>`,
     ];
     if (worktrees.length) {
       tree.push(`<span class="np-tree-item np-tree-dir">repos/</span>`);
@@ -4085,10 +4442,16 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
   }
 
   async function create() {
+    // Enter reaches here too: it must neither start a second creation nor get
+    // past a disabled button.
+    if (creating || createBtn.disabled) return;
     const name = nameInput.value.trim();
     if (!name) { showError('Give the project a name.'); nameInput.focus(); return; }
     showError('');
-    createBtn.disabled = true;
+    // What the user agreed to is what is on screen now.
+    const reference = addReference && notesFolder ? referenceOfferModel(notes.state.result?.reference).files : null;
+    creating = true;
+    updateCreateButton();
     createBtn.textContent = hasWorktree() ? 'Creating worktrees…' : 'Creating…';
     let result;
     try {
@@ -4102,13 +4465,19 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
         })),
         sharedBranch: sharedBox.checked,
         branchName: branchInput.value.trim(),
+        ...(notesFolder ? { notesFolder } : {}),
       });
     } catch (err) {
       result = { error: err.message };
     }
-    createBtn.disabled = false;
-    createBtn.textContent = 'Create project';
-    if (!result || result.error) { showError(result?.error || 'Could not create the project.'); return; }
+    if (!result?.ok) {
+      creating = false;
+      createBtn.textContent = 'Create project';
+      updateCreateButton();
+      showError(result?.error || 'Could not create the project.');
+      return;
+    }
+    const referenceProblem = reference ? await addReferenceAfterCreate(result.project.id, reference) : null;
     close();
     projectsUi.selectedProjectId = result.project?.id || null;
     setProjectTab(projectsUi.selectedProjectId, 'overview');
@@ -4117,14 +4486,25 @@ async function showNewProjectDialog({ name: initialName = '', folders: initialFo
     const tab = document.querySelector('.sidebar-tab[data-tab="projects"]');
     if (tab && activeTab !== 'projects') tab.click();
     else showProjectOverview();
+    const problems = [];
     if (result.errors?.length) {
-      alert(`Project created, but some worktrees could not be made:\n\n${result.errors.join('\n')}\n\nAttach them again from the project settings.`);
+      problems.push(`Some worktrees could not be made:\n\n${result.errors.join('\n')}\n\nAttach them again from the project settings.`);
     }
+    if (result.notesErrors?.length) {
+      problems.push(`The plan and todos folder is not fully set up:\n\n${result.notesErrors.join('\n')}`);
+    }
+    if (referenceProblem) problems.push(referenceProblem);
+    if (problems.length) alert(`Project created.\n\n${problems.join('\n\n')}`);
   }
 
   q('#np-add-folder').onclick = async () => addFolder(await window.api.browseFolder());
   q('.add-project-cancel-btn').onclick = close;
   createBtn.onclick = create;
+  notesSelect.onchange = () => {
+    chooseNotesFolder(notesSelect.value);
+    renderNotesSelect();
+    renderPreview();
+  };
   nameInput.addEventListener('input', () => { renderBranchLine(); renderPreview(); });
   branchInput.addEventListener('input', () => { renderBranchLine(); renderPreview(); });
   sharedBox.addEventListener('change', () => { renderFolders(); renderPreview(); });

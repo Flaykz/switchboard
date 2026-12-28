@@ -7,6 +7,11 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const git = require('../git');
 
+// Keep the machine's git config (autocrlf, tag and commit signing) out of the
+// throwaway repositories.
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+
 const haveGit = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
 
 // A throwaway repository with one commit, so branches and worktrees have

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../public/projects-view.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../public/projects-view.js'), 'utf8').replace(/\r\n/g, '\n');
 const between = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
 const flow = between("/** A project's worktrees, each marked dirty", '/**\n * What is still alive in a project')
   + between('/**\n * Reopening is one click.', '/** Stop every running session and task in a project, after confirming. */');

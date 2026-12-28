@@ -14,6 +14,7 @@ import { json } from '@codemirror/lang-json';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
 import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { rust } from '@codemirror/lang-rust';
 import { go } from '@codemirror/lang-go';
 import { java } from '@codemirror/lang-java';
@@ -545,3 +546,4 @@ window.cmOpenGotoLine = openGotoLine;
 
 marked.setOptions({ breaks: true, gfm: true });
 window.marked = marked;
+window.DOMPurify = DOMPurify;

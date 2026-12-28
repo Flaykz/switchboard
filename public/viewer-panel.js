@@ -22,6 +22,7 @@ class ViewerPanel {
    * @param {HTMLElement} container - Parent element to render into
    * @param {Object} opts
    * @param {Function}  opts.onSave       - async (filePath, content) => result
+   * @param {Function}  opts.acceptReload - (filePath, diskContent, buffer) => false keeps the buffer
    * @param {Function}  opts.onClose      - () => void
    * @param {boolean}   opts.copyPath     - Show copy-path button
    * @param {boolean}   opts.copyContent  - Show copy-content button
@@ -344,7 +345,7 @@ class ViewerPanel {
     } else {
       this.previewEl.className = 'markdown-preview';
       this.previewEl.style.display = 'block';
-      this.previewEl.innerHTML = window.marked.parse(this.getContent());
+      this.previewEl.innerHTML = renderMarkdown(this.getContent());
     }
   }
 
@@ -502,6 +503,7 @@ class ViewerPanel {
 
     const newContent = result.content;
     const currentContent = this.getContent();
+    if (this.opts.acceptReload && !this.opts.acceptReload(this.filePath, newContent, currentContent)) return;
     if (newContent === currentContent) return;
 
     if (this.editorView) {

@@ -67,6 +67,17 @@ test('starts a shell task, retains output, accepts input, and stops it', async (
   assert.match(manager.getRun('/project', 'dev').output, /\[Task stopped\]/);
 });
 
+test('a NUL in a task is removed from the command line', async () => {
+  const task = {
+    label: 'nul', type: 'shell', executable: 'npm\0', args: ['x & echo.>INJECTED & rem \0 tail'],
+    cwd: process.cwd(), env: {}, useShell: true, dependsOn: [], dependsOrder: 'parallel', supported: true,
+  };
+  const { manager, spawns } = makeManager([task]);
+  manager.startTask('/project', 'nul');
+  await nextTurn();
+  assert.equal(spawns[0].args.at(-1), "npm 'x & echo.>INJECTED & rem  tail'");
+});
+
 test('starts a process task through the login shell with quoted argv', async () => {
   const task = {
     label: 'server', type: 'process', executable: 'tool with spaces', args: ['serve', 'two words'],

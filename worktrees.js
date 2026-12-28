@@ -570,7 +570,9 @@ function runUserCommand(command, cwd, extraEnv = {}, { timeoutMs = HOOK_TIMEOUT_
   return new Promise((resolve) => {
     const isWindows = process.platform === 'win32';
     const file = isWindows ? (process.env.ComSpec || 'cmd.exe') : (process.env.SHELL || '/bin/sh');
-    const args = isWindows ? ['/d', '/s', '/c', command] : ['-lc', command];
+    // With /s, cmd drops the first and last quote of the line, so wrap the
+    // command or one that starts with a quoted program path would break.
+    const args = isWindows ? ['/d', '/s', '/c', `"${command}"`] : ['-lc', command];
     let output = '';
     let timedOut = false;
     let settled = false;
@@ -645,6 +647,9 @@ async function runPostCreate(projectId, worktreePath) {
 async function removeWorktree(projectId, worktreePath, opts = {}) {
   const context = await requireProjectWorktree(projectId, worktreePath);
   const { worktree, mainPath, folder } = context;
+  // Before anything runs: the checkout may be where the project's notes are.
+  const notesError = projects.notesDetachError(projectId, worktree.path, { removesCheckout: true });
+  if (notesError) return { error: notesError };
   if (worktree.locked && !opts.unlock) {
     return { error: `The worktree is locked${worktree.lockReason ? `: ${worktree.lockReason}` : ''}`, locked: true };
   }

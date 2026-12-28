@@ -34,7 +34,7 @@ const { shouldStartFresh, shouldBlockArchivedSession } = require('./session-laun
 const { createTerminalActivity } = require('./terminal-activity');
 
 // Shell profiles → shell-profiles.js
-const { discoverShellProfiles, getShellProfiles, resolveShell, isWindows, isWslShell, windowsToWslPath, shellArgs, quoteArgvForShell } = require('./shell-profiles');
+const { discoverShellProfiles, getShellProfiles, resolveShell, isWindows, isWslShell, windowsToWslPath, shellArgs, cliCommand, prefixError, commandLengthError } = require('./shell-profiles');
 const { scanSchedules } = require('./schedule-runner');
 const { encodeProjectPath } = require('./encode-project-path');
 const { resolveEffectiveSettings } = require('./resolve-effective-settings');
@@ -424,9 +424,8 @@ function guarded(fn) {
   };
 }
 ipcMain.handle('get-project-tree', guarded((showArchived) => {
-  // Mirrors get-projects: until the cache is populated there is nothing to
-  // file, and the renderer is told via projects-changed once there is.
-  if (!isCachePopulated() || !isSearchIndexPopulated()) return { projects: [] };
+  // No cache guard, unlike get-projects: projects live in their own tables, and
+  // on a fresh install the session cache stays empty until a first session.
   return projects.buildProjectTree(!!showArchived);
 }));
 ipcMain.handle('create-project', guarded((spec) => projects.createProject(spec || {})));
@@ -504,6 +503,13 @@ ipcMain.handle('list-env-files', guarded((folderPath) => ({
 })));
 ipcMain.handle('save-project-brief', guarded((id, content) => projects.saveBrief(id, content)));
 ipcMain.handle('create-project-file', guarded((id, name, content) => projects.createProjectFile(id, name, content)));
+ipcMain.handle('read-project-note', guarded((id, name) => projects.readNote(id, name)));
+ipcMain.handle('save-project-note', guarded((id, name, content, loaded) => projects.saveNote(id, name, content, loaded)));
+ipcMain.handle('get-project-instructions', guarded((id) => projects.agentInstructions(id)));
+ipcMain.handle('write-project-instructions', guarded((id, seen) => projects.writeAgentInstructions(id, seen)));
+ipcMain.handle('add-instructions-reference', guarded((id, shown) => projects.addInstructionsReference(id, shown)));
+ipcMain.handle('preview-notes-folder', guarded((spec) => projects.notesFolderPreview(spec || {})));
+ipcMain.handle('set-project-notes-folder', guarded((id, opts) => projects.setNotesFolder(id, opts || {})));
 ipcMain.handle('add-project-files', guarded((id, sourcePaths) => projects.addProjectFiles(id, sourcePaths)));
 ipcMain.handle('list-recent-project-files', guarded((id) => projects.listRecentProjectFiles(id)));
 ipcMain.handle('get-project-plan', guarded((id) => projects.readProjectPlan(id)));
@@ -1431,14 +1437,14 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         env: terminalEnv,
       });
     } else {
-      // Argv is built by the harness and quoted here, so a value can never be
+      // Argv is built by the harness and quoted by cliCommand below, so a value can never be
       // spliced into the command line as shell syntax.
       const cliArgs = harness.buildLaunchArgs({
         sessionId, isNew: startFresh, options: sessionOptions,
       });
 
-      let claudeCmd = harness.binary;
-      if (cliArgs.length) claudeCmd += ' ' + quoteArgvForShell(shell, cliArgs);
+      let prefix = '';
+      let suffix = '';
 
       // customArgs is raw shell too, like preLaunchCmd below: the user's shell
       // does the quoting, e.g. --settings '{"outputStyle": "Learning"}'
@@ -1447,7 +1453,7 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         if (/[\r\n]/.test(custom)) {
           return { ok: false, error: 'customArgs must not contain newlines' };
         }
-        claudeCmd += ' ' + custom;
+        suffix = custom;
       }
 
       // preLaunchCmd is raw shell by design (e.g. "aws-vault exec profile --") — block newlines only
@@ -1456,7 +1462,9 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         if (/[\r\n]/.test(pre)) {
           return { ok: false, error: 'preLaunchCmd must not contain newlines' };
         }
-        claudeCmd = pre + ' ' + claudeCmd;
+        const preError = prefixError(shell, pre);
+        if (preError) return { ok: false, error: preError };
+        prefix = pre;
       }
 
       // Start MCP server for this session so Claude CLI sends diffs/file opens to Switchboard
@@ -1464,10 +1472,17 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
       if (isClaudeSession && sessionOptions?.mcpEmulation !== false) {
         try {
           mcpServer = await startMcpServer(sessionId, [projectPath], mainWindow, log);
-          claudeCmd += ' --ide';
+          suffix += ' --ide';
         } catch (err) {
           log.error(`[mcp] Failed to start MCP server for ${sessionId}: ${err.message}`);
         }
+      }
+
+      const claudeCmd = cliCommand(shell, harness.binary, cliArgs, { prefix, suffix: suffix.trimStart() });
+      const lengthError = commandLengthError(shell, claudeCmd);
+      if (lengthError) {
+        if (mcpServer) shutdownMcpServer(sessionId);
+        return { ok: false, error: lengthError };
       }
 
       const ptyEnv = {
@@ -1496,6 +1511,7 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
 
     }
   } catch (err) {
+    if (mcpServer) shutdownMcpServer(sessionId);
     return { ok: false, error: `Error spawning PTY: ${err.message}` };
   }
 
@@ -1752,7 +1768,11 @@ ipcMain.on('terminal-resize', (_event, sessionId, cols, rows) => {
     // accumulating prompt redraws that pollute reattach replay
     if (session.isPlainTerminal) session._suppressBuffer = true;
 
-    session.pty.resize(cols, rows);
+    // On Windows the shell can be gone before its exit event arrives: node-pty then throws.
+    try { session.pty.resize(cols, rows); } catch {
+      session._suppressBuffer = false;
+      return;
+    }
 
     if (session.isPlainTerminal) {
       setTimeout(() => { session._suppressBuffer = false; }, 200);

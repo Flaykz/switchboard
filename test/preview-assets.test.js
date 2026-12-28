@@ -6,6 +6,13 @@ const path = require('node:path');
 const { MAX_ASSET_BYTES, createPreviewAssetUrl, handlePreviewAssetRequest } = require('../preview-assets');
 const { readProjectFile } = require('../project-files');
 
+// File symlinks need Developer Mode or elevation on Windows.
+function trySymlink(target, link) {
+  try { fs.symlinkSync(target, link); return true; }
+  catch (err) { if (err.code === 'EPERM') return false; throw err; }
+}
+const NO_SYMLINK = 'file symlinks need Developer Mode on Windows (EPERM); every other assertion ran';
+
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-preview-assets-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -39,18 +46,29 @@ test('asset requests cannot write, read hidden/non-web files or leave the regist
   fs.writeFileSync(path.join(root, 'ok.js'), 'public');
   fs.writeFileSync(path.join(root, '.env.json'), '{"token":"secret"}');
   fs.writeFileSync(path.join(root, 'private.pem'), 'secret');
-  fs.symlinkSync(path.join(dir, 'outside.js'), path.join(root, 'escape.js'));
-  fs.symlinkSync(path.join(root, '.env.json'), path.join(root, 'hidden.json'));
+  fs.mkdirSync(path.join(dir, 'elsewhere'));
+  fs.writeFileSync(path.join(dir, 'elsewhere/outside.js'), 'secret');
+  fs.symlinkSync(path.join(dir, 'elsewhere'), path.join(root, 'escape-dir'), 'junction');
+  fs.mkdirSync(path.join(root, '.secret'));
+  fs.writeFileSync(path.join(root, '.secret/token.json'), 'secret');
+  fs.symlinkSync(path.join(root, '.secret'), path.join(root, 'alias'), 'junction');
+  const linked = trySymlink(path.join(dir, 'outside.js'), path.join(root, 'escape.js'))
+    && trySymlink(path.join(root, '.env.json'), path.join(root, 'hidden.json'));
   assert.equal((await request('../ok.js', 'POST')).status, 405);
   assert.equal(fs.readFileSync(path.join(root, 'ok.js'), 'utf8'), 'public');
   assert.equal((await request('../.env.json')).status, 403);
   assert.equal((await request('../private.pem')).status, 403);
-  assert.equal((await request('../escape.js')).status, 403);
-  assert.equal((await request('../hidden.json')).status, 403);
+  assert.equal((await request('../escape-dir/outside.js')).status, 403);
+  assert.equal((await request('../alias/token.json')).status, 403);
+  if (linked) {
+    assert.equal((await request('../escape.js')).status, 403);
+    assert.equal((await request('../hidden.json')).status, 403);
+  }
   assert.equal((await request('/..%2foutside.js')).status, 403);
   assert.equal((await request('/..%5coutside.js')).status, 403);
   assert.equal((await request('switchboard-preview://unknown/ok.js')).status, 404);
   assert.equal((await request('file://' + path.join(dir, 'outside.js'))).status, 404);
+  if (!linked) t.skip(NO_SYMLINK);
 });
 
 test('asset loader bounds reads, supports HEAD and uses distinct scopes per folder', async t => {

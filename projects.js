@@ -23,6 +23,11 @@ const crypto = require('crypto');
 const git = require('./git');
 const gitGraphService = require('./git-graph-service');
 const planParser = require('./public/plan-parser');
+const { NOTE_FILES, noteDir } = require('./public/notes-path');
+const projectNotes = require('./project-notes');
+const projectInstructions = require('./project-instructions');
+const projectReference = require('./project-reference');
+const { readPreviewFile } = require('./project-files');
 const sessionConfig = require('./public/session-config');
 
 const DEFAULT_ROOT_NAME = 'Switchboard';
@@ -35,10 +40,12 @@ const PROJECT_STATUSES = new Set(['active', 'done']);
 // A .env is a few lines; anything larger under that name is something else.
 const ENV_FILE_MAX_BYTES = 1024 * 1024;
 const ENV_SKIP_DIRS = new Set(['.git', 'node_modules', 'vendor', '.venv', 'venv']);
+// How often the notes kept in a repository are checked for changes.
+const NOTE_POLL_MS = 1000;
 
 const scheduleTime = require('./public/schedule-time');
 
-let db, log, buildProjectsFromCache, notifyRendererProjectsChanged, isHarnessId, plansDir;
+let db, log, buildProjectsFromCache, notifyRendererProjectsChanged, isHarnessId, plansDir, notePollMs;
 
 function init(ctx) {
   db = ctx.db;
@@ -50,6 +57,8 @@ function init(ctx) {
   isHarnessId = ctx.isHarnessId || (() => true);
   // Where Claude Code keeps plan-mode plans (~/.claude/plans), for adopting one.
   plansDir = ctx.plansDir || path.join(os.homedir(), '.claude', 'plans');
+  // Tests shorten it.
+  notePollMs = ctx.notePollMs || NOTE_POLL_MS;
   // Project templates; tests point this at a temp folder or the bundled one.
   templatesDir = ctx.templatesDir || null;
 }
@@ -106,12 +115,13 @@ const MANAGED_END = '<!-- /switchboard:managed -->';
 const MANAGED_NOTE = '<!-- Managed by Switchboard: this block is replaced on update. Put your own notes outside it. -->';
 const BRIEF_FILES = ['CLAUDE.md', 'AGENTS.md'];
 
-function foldersSection(folderPaths) {
+function foldersSection(folderPaths, notesDir) {
   const lines = ['## Attached folders'];
   if (!folderPaths.length) {
     lines.push('No folders are attached yet. Attach the repos this project works in from the project settings in Switchboard.');
   } else {
-    lines.push("These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The project folder holds shared plans, notes, drafts, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.");
+    const holds = notesDir ? 'notes, drafts' : 'plans, notes, drafts';
+    lines.push(`These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The project folder holds shared ${holds}, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.`);
     for (const p of folderPaths) lines.push(`- ${p}`);
   }
   return lines.join('\n') + '\n';
@@ -122,17 +132,24 @@ function foldersSection(folderPaths) {
 // parsed. Neither is read at the start of a session; the rules say to open
 // them only when the user brings the plan or the todos up. None of these
 // files is created up front: the agent makes them when it first needs them.
-const PROJECT_FILES = ['plan.md', 'plan-tracker.md', 'todos.md', 'memory.md'];
+const PROJECT_FILES = NOTE_FILES;
+// The files that make up a project's notes: memory.md never leaves the root.
+const PLAN_FILES = NOTE_FILES.filter(name => name !== 'memory.md');
+
+/** The one place main resolves a note file (plan, tracker, todos, memory). */
+function notesPath(project, name) {
+  return path.join(noteDir(project, name) || project.root, name);
+}
 
 /** The one block Switchboard owns: title, folder, rules, attached folders. */
-function managedBlock(name, root, folderPaths = []) {
+function managedBlock(name, root, folderPaths = [], notesDir = null) {
   return `${MANAGED_START}
 ${MANAGED_NOTE}
 # ${name}
 Project folder: ${root}
 
-${briefRules(root)}
-${foldersSection(folderPaths)}${MANAGED_END}
+${projectInstructions.briefRules({ root, notesDir })}
+${foldersSection(folderPaths, notesDir)}${MANAGED_END}
 `;
 }
 
@@ -140,32 +157,9 @@ ${foldersSection(folderPaths)}${MANAGED_END}
  * A new brief: the managed block, then whatever the template adds below it as
  * the user's own text. Without a template the managed block is the whole file.
  */
-function defaultBrief(name, root, folderPaths = [], header = null) {
-  const block = managedBlock(name, root, folderPaths);
+function defaultBrief(name, root, folderPaths = [], header = null, notesDir = null) {
+  const block = managedBlock(name, root, folderPaths, notesDir);
   return header ? `${block}\n${header}` : block;
-}
-
-function briefRules(root) {
-  const plan = path.join(root, 'plan.md');
-  const tracker = path.join(root, 'plan-tracker.md');
-  const todos = path.join(root, 'todos.md');
-  const memory = path.join(root, 'memory.md');
-  return `## Working rules
-- This folder is the project. Keep plans, notes and drafts here, not in the attached folders.
-- When the user asks for a plan, write it to ${plan} in whatever form fits the work.
-- Whenever you write or change a plan, also keep ${tracker} up to date: one
-  "## Phase N: title" heading per phase, each with "- [ ]" checkbox items under it.
-  Tick an item when it is finished and the heading's own checkbox when the whole
-  phase is done. Switchboard reads this file to show progress.
-- Keep follow-ups and ideas in ${todos} as "- [ ]" checkbox lines. When asked to
-  add a todo, append it there. Tick a todo when it is done. Work that is already
-  a phase or an item in the tracker does not belong in the todos as well.
-- Anything you want to remember across sessions goes in ${memory}.
-- Read ${plan}, ${tracker} or ${todos} only when the user brings up the plan or
-  the todos. Not at the start of a session, and not again before each task.
-  What you have already read stays current until you change it.
-- These files may not exist yet. Create them when you first need them.
-`;
 }
 
 function writeIfMissing(filePath, content) {
@@ -175,8 +169,8 @@ function writeIfMissing(filePath, content) {
 }
 
 /** Only the brief is written up front; plan, tracker, todos and memory are the agent's to create. */
-function writeProjectFiles(root, name, folderPaths, header = null) {
-  const brief = defaultBrief(name, root, folderPaths, header);
+function writeProjectFiles(root, name, folderPaths, header = null, notesDir = null) {
+  const brief = defaultBrief(name, root, folderPaths, header, notesDir);
   for (const file of BRIEF_FILES) writeIfMissing(path.join(root, file), brief);
 }
 
@@ -293,12 +287,124 @@ function createProjectFile(projectId, name, content) {
   const project = db.getProject(projectId);
   if (!project) return { error: 'Project not found' };
   if (!PROJECT_FILES.includes(name)) return { error: `Not a project file: ${name}` };
-  const filePath = path.join(project.root, name);
+  const note = prepareNoteWrite(project, name);
+  if (note.error) return { error: note.error };
+  const { filePath } = note;
   if (fs.existsSync(filePath)) return { ok: true, filePath, created: false };
   const label = name.replace(/\.md$/, '').replace(/-/g, ' ');
   const text = typeof content === 'string' ? content : `# ${project.name} ${label}\n\n`;
-  try { fs.writeFileSync(filePath, text, 'utf8'); } catch (err) { return { error: err.message }; }
+  // 'wx': a file that appeared since the check (a checkout, a session) is kept.
+  try { fs.writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' }); } catch (err) {
+    if (err.code === 'EEXIST') return { ok: true, filePath, created: false };
+    return { error: err.message };
+  }
   return { ok: true, filePath, created: true };
+}
+
+// --- Note access ---
+// A note may live in an attached repository (notesDir), outside the project
+// folder. These are the only paths that reach it, by project and file name, so
+// the page never names a path and project-file access stays confined to root.
+
+function resolveNote(project, name) {
+  return projectNotes.resolveNote(project, db.listProjectFolders(project.id), name);
+}
+
+function prepareNoteWrite(project, name) {
+  return projectNotes.prepareNoteWrite(project, db.listProjectFolders(project.id), name);
+}
+
+/** A note's text, or null when it does not exist or cannot be reached. */
+function readNoteText(project, name) {
+  const note = resolveNote(project, name);
+  if (note.error) return null;
+  try { return fs.readFileSync(note.filePath, 'utf8'); } catch { return null; }
+}
+
+/** One note for the page's editor and cards. */
+function readNote(projectId, name) {
+  const project = db.getProject(projectId);
+  if (!project) return { ok: false, error: 'Project not found' };
+  if (!PROJECT_FILES.includes(name)) return { ok: false, error: `Not a project file: ${name}` };
+  const note = resolveNote(project, name);
+  if (note.error) return { ok: false, error: note.error, code: 'NOTES_UNAVAILABLE' };
+  try { return { ok: true, ...readPreviewFile(note.filePath) }; } catch (err) {
+    return { ok: false, error: err.message, code: err.code };
+  }
+}
+
+/**
+ * Save the editor's text to a note. A note outside the project folder changes
+ * under us (checkout, pull, session), so it is only written while the disk still
+ * holds `loaded`, the text the editor started from (null: no file). Otherwise
+ * nothing is written and the answer is NOTE_CONFLICT with the text on disk, to
+ * send back as `loaded` once the user agreed to overwrite it.
+ */
+function saveNote(projectId, name, content, loaded) {
+  const project = db.getProject(projectId);
+  if (!project) return { ok: false, error: 'Project not found' };
+  if (!PROJECT_FILES.includes(name)) return { ok: false, error: `Not a project file: ${name}` };
+  if (typeof content !== 'string') return { ok: false, error: 'A note must be text' };
+  const note = resolveNote(project, name);
+  if (note.error) return { ok: false, error: note.error };
+  if (note.dir) return saveSharedNote(project, name, note.filePath, content, loaded);
+  if (!fs.existsSync(note.filePath)) return { ok: false, error: 'File does not exist' };
+  try { fs.writeFileSync(note.filePath, content, 'utf8'); } catch (err) { return { ok: false, error: err.message }; }
+  return { ok: true };
+}
+
+function saveSharedNote(project, name, filePath, content, loaded) {
+  // The editor only speaks LF: line endings alone are not a change.
+  const lf = (text) => text.replace(/\r\n/g, '\n');
+  let disk = null;
+  try { disk = fs.readFileSync(filePath, 'utf8'); } catch (err) {
+    if (err.code !== 'ENOENT') return { ok: false, error: err.message };
+  }
+  const conflict = () => ({
+    ok: false, code: 'NOTE_CONFLICT', disk,
+    error: disk === null ? `${name} no longer exists on disk.` : `${name} changed on disk since it was opened.`,
+  });
+  const expected = disk === null
+    ? loaded === null
+    : lf(disk) === lf(content) || (typeof loaded === 'string' && lf(disk) === lf(loaded));
+  if (!expected) return conflict();
+  if (disk === null) {
+    const prepared = prepareNoteWrite(project, name);
+    if (prepared.error) return { ok: false, error: prepared.error };
+  }
+  try { fs.writeFileSync(filePath, content, { encoding: 'utf8', flag: disk === null ? 'wx' : 'w' }); } catch (err) {
+    if (err.code !== 'EEXIST') return { ok: false, error: err.message };
+    disk = readTextOrEmpty(filePath);
+    return conflict();
+  }
+  return { ok: true };
+}
+
+// --- Agent instructions ---
+// instructions.md and the reference line live in the repository: they are only
+// written here on the user's action, never by a brief sync.
+
+function withNotesProject(projectId, run) {
+  const project = db.getProject(projectId);
+  if (!project) return { ok: false, error: 'Project not found' };
+  return run(project, db.listProjectFolders(projectId));
+}
+
+/** The state of instructions.md and of the reference line, with their previews. */
+function agentInstructions(projectId) {
+  return withNotesProject(projectId, (project, folders) => ({
+    ok: true,
+    instructions: projectInstructions.instructionsStatus(project, folders),
+    reference: projectReference.referencePreview(project, folders),
+  }));
+}
+
+function writeAgentInstructions(projectId, seen) {
+  return withNotesProject(projectId, (project, folders) => projectInstructions.writeInstructions(project, folders, seen));
+}
+
+function addInstructionsReference(projectId, shown) {
+  return withNotesProject(projectId, (project, folders) => projectReference.addReference(project, folders, shown));
 }
 
 /** Files the user has dropped into this project's durable context folder. */
@@ -466,14 +572,17 @@ function syncBriefFile(filePath, block) {
  */
 async function syncProjectBrief(projectId) {
   const project = db.getProject(projectId);
-  if (!project) return;
+  if (!project) return [];
   const folders = db.listProjectFolders(projectId);
-  const block = managedBlock(project.name, project.root, folders.map(f => f.path));
+  const block = managedBlock(project.name, project.root, folders.map(f => f.path), project.notesDir);
+  const failed = [];
   for (const file of BRIEF_FILES) {
     try { syncBriefFile(path.join(project.root, file), block); } catch (err) {
       log.error?.(`[projects] could not update ${file} in ${project.root}`, err);
+      failed.push(file);
     }
   }
+  return failed;
 }
 
 /**
@@ -592,6 +701,10 @@ function projectNode(row, folderRows = [], trackRows = [], scheduleRows = []) {
     sharedBranch: row.sharedBranch === undefined ? true : !!row.sharedBranch,
     branchName: row.branchName || null,
     defaultCwd: row.defaultCwd || null,
+    notesDir: row.notesDir || null,
+    notesError: projectNotes.notesError(row, folderRows),
+    // Only a folder that is gone can be replaced by the one it moved to.
+    notesCarrierMissing: !!row.notesDir && isMissing(projectNotes.notesCarrier(row.notesDir)),
     snoozedUntil: row.snoozedUntil || null,
     snoozedAt: row.snoozedAt || null,
     created: row.created, modified: row.modified,
@@ -616,6 +729,185 @@ function loadProjectNode(id) {
 
 // --- Create / update / delete ---
 
+/**
+ * The notesDir of a new project that keeps its plan and todos in one of its
+ * folders. Computed here: the page only says which folder.
+ */
+async function notesDirForNewProject(value, folders) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return { error: 'Notes folder must be an absolute path' };
+  const folder = folders.find(f => projectNotes.samePath(f.path, value));
+  if (!folder) return { error: 'Notes folder must be one of the attached folders' };
+  // A new worktree does not exist yet, so it cannot be checked before writing.
+  if (folder.mode !== 'in-place') return { error: 'Notes can only be kept in a folder attached in place, not on a new worktree' };
+  const refused = await notesCarrierError(folder.path);
+  if (refused) return { error: refused };
+  return { notesDir: projectNotes.notesDirIn(folder.path) };
+}
+
+/** Why a folder cannot carry the notes, or null. */
+async function notesCarrierError(folderPath) {
+  try { await git.repoRoot(folderPath); } catch {
+    return `Notes folder is not inside a git repository: ${folderPath}`;
+  }
+  return unusableCarrier(folderPath);
+}
+
+/** The part of notesCarrierError that can be checked again without waiting. */
+function unusableCarrier(folderPath) {
+  const reason = projectNotes.notesDirError(folderPath);
+  return reason ? `Cannot keep notes in ${folderPath}: ${reason}` : null;
+}
+
+// --- Changing where the notes are kept ---
+// Nothing is copied or moved on disk: only the project points elsewhere.
+
+/** The attached folder a path names, whatever its spelling. */
+function attachedFolder(folders, folderPath) {
+  return folders.find(f => projectNotes.samePath(f.path, folderPath))
+    || folders.find(f => realOrResolved(f.path) === realOrResolved(folderPath))
+    || null;
+}
+
+const WORKTREE_REFUSAL = 'Notes can only be kept in a folder attached in place, not on a worktree';
+
+/**
+ * True when carrier is, or is inside, a worktree folder of the project:
+ * removing that checkout would delete the notes with it.
+ */
+function inWorktree(folders, carrier) {
+  const held = realOrResolved(carrier);
+  return folders.some(f => f.mode === 'worktree' && projectNotes.within(realOrResolved(f.path), held));
+}
+
+/** True only when nothing is there: an unreadable folder is not a moved one. */
+function isMissing(p) {
+  try { fs.statSync(p); return false; } catch (err) {
+    return err.code === 'ENOENT' || err.code === 'ENOTDIR';
+  }
+}
+
+/**
+ * What a project would find if its notes were kept in `folder` (null: the
+ * project folder). Read only. projectId, when given, is the project that is
+ * changing; without it this is the preview of a new project.
+ * { ok, notesDir, files: [{ name, state: 'kept'|'created'|'later' }], hasNotes,
+ *   reference } where reference is referencePreview's answer (null at the root).
+ */
+async function notesFolderPreview({ folder, projectId } = {}) {
+  const fail = (error, code) => ({ ok: false, error, ...(code ? { code } : {}) });
+  if (folder !== null && (typeof folder !== 'string' || !path.isAbsolute(folder))) return fail('Notes folder must be an absolute path');
+  if (folder !== null) {
+    const refused = await notesCarrierError(path.resolve(folder));
+    if (refused) return fail(refused);
+  }
+  const project = projectId ? db.getProject(projectId) : null;
+  if (projectId && !project) return fail('Project not found');
+
+  let carrier = null;
+  if (folder !== null) {
+    const folders = project ? db.listProjectFolders(projectId) : [];
+    const attached = attachedFolder(folders, folder);
+    carrier = attached ? attached.path : path.resolve(folder);
+    if (inWorktree(folders, carrier)) return fail(WORKTREE_REFUSAL, 'WORKTREE');
+  }
+  const notesDir = carrier ? projectNotes.notesDirIn(carrier) : null;
+  const names = carrier ? [...PLAN_FILES, projectInstructions.INSTRUCTIONS_FILE] : PLAN_FILES;
+  const dir = notesDir || project?.root || null;
+  const found = dir ? projectNotes.notesFiles(dir, names) : names.map(name => ({ name, exists: false, isFile: false }));
+  const files = found.map(f => ({
+    name: f.name,
+    state: f.exists ? 'kept' : f.name === projectInstructions.INSTRUCTIONS_FILE ? 'created' : 'later',
+  }));
+  const hasNotes = found.some(f => f.isFile && PLAN_FILES.includes(f.name));
+  const reference = carrier
+    ? projectReference.referencePreview({ notesDir }, [{ path: carrier }], { instructionsPlanned: true })
+    : null;
+  return { ok: true, notesDir, files, hasNotes, reference };
+}
+
+/**
+ * Keep a project's notes in `folder` (null: the project folder). `expected` is
+ * the notesDir the user was looking at. replaceMissing: the repository moved, so
+ * the new folder takes the place of the old one. allowEmpty: accept a target
+ * with no notes yet.
+ * { ok, project, warnings, unchanged? } | { ok: false, error, code? } with code
+ * CHANGED, NO_NOTES, WORKTREE or OLD_PRESENT.
+ */
+async function setNotesFolder(projectId, { folder, expected, replaceMissing = false, allowEmpty = false } = {}) {
+  const fail = (error, code) => ({ ok: false, error, ...(code ? { code } : {}) });
+  if (!db.getProject(projectId)) return fail('Project not found');
+  if (folder !== null && (typeof folder !== 'string' || !path.isAbsolute(folder))) return fail('Notes folder must be an absolute path');
+  if (expected !== null && typeof expected !== 'string') return fail('The current notes folder is required');
+  if (folder !== null) {
+    const refused = await notesCarrierError(path.resolve(folder));
+    if (refused) return fail(refused);
+  }
+
+  // Nothing below waits until the rows are written: what was read before the
+  // await above may be stale by now.
+  const project = db.getProject(projectId);
+  if (!project) return fail('Project not found');
+  const folders = db.listProjectFolders(projectId);
+  const current = project.notesDir || null;
+  let attached = null;
+  let carrier = null;
+  if (folder !== null) {
+    attached = attachedFolder(folders, folder);
+    carrier = attached ? attached.path : path.resolve(folder);
+    if (inWorktree(folders, carrier)) return fail(WORKTREE_REFUSAL, 'WORKTREE');
+    const unusable = unusableCarrier(carrier);
+    if (unusable) return fail(unusable);
+  }
+  const notesDir = carrier ? projectNotes.notesDirIn(carrier) : null;
+  const same = (a, b) => (a === null || b === null ? a === b : projectNotes.samePath(a, b));
+  // Already there (a repeated click, another window): nothing left to do.
+  if (same(current, notesDir) && (!carrier || attached)) {
+    return { ok: true, unchanged: true, project: loadProjectNode(projectId), warnings: [] };
+  }
+  if (!same(current, expected)) return fail('The notes folder of this project changed meanwhile.', 'CHANGED');
+  let replaced = null;
+  if (replaceMissing) {
+    const old = current && projectNotes.notesCarrier(current);
+    if (!old || !carrier || !isMissing(old)) return fail('The previous folder is still there, so it is not replaced.', 'OLD_PRESENT');
+    replaced = folders.find(f => projectNotes.samePath(f.path, old)) || null;
+  }
+  const hasNotes = projectNotes.notesFiles(notesDir || project.root, PLAN_FILES).some(f => f.isFile);
+  if (!hasNotes && !allowEmpty) return fail('There is no plan or todos there.', 'NO_NOTES');
+
+  if (replaced) {
+    moveFolderRows(projectId, replaced.path, carrier);
+  } else if (carrier && !attached) {
+    const sortOrder = folders.reduce((max, f) => Math.max(max, f.sortOrder || 0), -1) + 1;
+    db.upsertProjectFolder({ projectId, path: carrier, mode: 'in-place', sortOrder });
+  }
+  db.updateProject(projectId, { notesDir, modified: new Date().toISOString() });
+
+  // The change is made: what fails from here on is reported, not undone.
+  const warnings = [];
+  const attempt = async (label, run) => {
+    try { await run(); } catch (err) {
+      log.error?.(`[projects] ${label}`, err);
+      warnings.push(`${label}: ${err.message}`);
+    }
+  };
+  if (notesDir) {
+    await attempt(projectInstructions.INSTRUCTIONS_FILE, () => {
+      const written = projectInstructions.createInstructionsIfMissing(db.getProject(projectId), db.listProjectFolders(projectId));
+      if (!written.ok) warnings.push(`${projectInstructions.INSTRUCTIONS_FILE}: ${written.error}`);
+    });
+  }
+  await attempt('Project instructions', async () => {
+    for (const file of await syncProjectBrief(projectId)) warnings.push(`${file} could not be updated in ${project.root}`);
+  });
+  await attempt('File watching', () => refreshPlanWatchers());
+  await attempt('Refresh', () => {
+    notifyRendererProjectsChanged();
+    planCtx?.send?.('project-plan-changed', projectId);
+  });
+  log.info?.(`[projects] notes of "${project.name}" are now in ${notesDir || project.root}`);
+  return { ok: true, project: loadProjectNode(projectId), warnings };
+}
+
 async function createProject(spec) {
   const name = typeof spec?.name === 'string' ? spec.name.trim() : '';
   if (!name) return { error: 'Project name is required' };
@@ -634,6 +926,12 @@ async function createProject(spec) {
     template = readTemplate(spec.template);
     if (!template) return { error: `Unknown template: ${spec.template}` };
   }
+  let notesDir = null;
+  if (spec.notesFolder) {
+    const notes = await notesDirForNewProject(spec.notesFolder, folders);
+    if (notes.error) return { error: notes.error };
+    notesDir = notes.notesDir;
+  }
 
   const slug = uniqueSlug(name);
   const rootDir = projectsRoot();
@@ -649,7 +947,7 @@ async function createProject(spec) {
   try {
     fs.mkdirSync(root, { recursive: true });
     const header = template ? applyTemplate(template, root, { name, slug, root }) : null;
-    writeProjectFiles(root, name, inPlace.map(f => f.path), header);
+    writeProjectFiles(root, name, inPlace.map(f => f.path), header, notesDir);
   } catch (err) {
     return { error: `Could not create ${root}: ${err.message}` };
   }
@@ -660,6 +958,7 @@ async function createProject(spec) {
     status: 'active',
     sharedBranch: spec.sharedBranch === undefined ? true : !!spec.sharedBranch,
     branchName,
+    notesDir,
     created: now, modified: now,
   };
   db.insertProject(row);
@@ -673,7 +972,12 @@ async function createProject(spec) {
     }));
   }
 
-  const errors = [];
+  const errors = []; // worktrees that could not be made
+  const notesErrors = [];
+  if (notesDir) {
+    const written = projectInstructions.createInstructionsIfMissing(row, db.listProjectFolders(row.id));
+    if (!written.ok) notesErrors.push(`${projectInstructions.INSTRUCTIONS_FILE}: ${written.error}`);
+  }
   for (const f of folders.filter(f => f.mode === 'worktree')) {
     const result = await attachWorktree(db.getProject(row.id), { path: f.path, branch: f.branch, copyEnv: f.copyEnv }, { notify: false });
     if (result.error) errors.push(`${f.path}: ${result.error}`);
@@ -682,7 +986,7 @@ async function createProject(spec) {
   log.info?.(`[projects] created "${name}" at ${root}`);
   refreshPlanWatchers();
   notifyRendererProjectsChanged();
-  return { ok: true, project: loadProjectNode(row.id), errors };
+  return { ok: true, project: loadProjectNode(row.id), errors, notesErrors };
 }
 
 function updateProject(id, patch) {
@@ -904,6 +1208,22 @@ async function attachWorktree(project, spec, { notify = true } = {}) {
 }
 
 /**
+ * Why a folder cannot leave the project, or null: without the one that holds
+ * the notes, the plan would silently start over. removesCheckout: the folder's
+ * whole checkout is being deleted, notes folder inside it included.
+ */
+function notesDetachError(projectId, folderPath, { removesCheckout = false } = {}) {
+  const notesDir = db.getProject(projectId)?.notesDir;
+  if (!notesDir) return null;
+  const carrier = projectNotes.notesCarrier(notesDir);
+  // Real paths: through a junction or symlink, two spellings are one checkout.
+  const held = realOrResolved(carrier);
+  const target = realOrResolved(folderPath);
+  const holds = projectNotes.samePath(held, target) || (removesCheckout && projectNotes.within(target, held));
+  return holds ? `${carrier} holds this project's plan and todos, so it cannot be detached or removed.` : null;
+}
+
+/**
  * Detach a folder. For a worktree folder, removeWorktree also deletes the
  * checkout (never the branch); a dirty checkout is refused with dirty: true
  * unless force is set, so the caller can ask before losing changes.
@@ -912,6 +1232,8 @@ async function detachFolder(id, folderPath, opts = {}) {
   const row = db.getProject(id);
   if (!row) return { error: 'Project not found' };
   const folder = db.listProjectFolders(id).find(f => f.path === folderPath) || null;
+  const notesError = notesDetachError(id, folderPath, { removesCheckout: folder?.mode === 'worktree' && !!opts.removeWorktree });
+  if (notesError) return { error: notesError };
   let worktreeRemoved = false;
   if (folder?.mode === 'worktree') {
     if (opts.removeWorktree && fs.existsSync(folder.path)) {
@@ -926,7 +1248,9 @@ async function detachFolder(id, folderPath, opts = {}) {
   db.deleteProjectFolder(id, folderPath);
   // A default or track cwd that pointed into the detached folder falls back
   // to the project folder rather than a place the project no longer works in.
-  if (row.defaultCwd && isInside(realOrResolved(row.defaultCwd), realOrResolved(folderPath))) {
+  // Read again: removing a worktree waited, and the default may have changed.
+  const defaultCwd = db.getProject(id)?.defaultCwd;
+  if (defaultCwd && isInside(realOrResolved(defaultCwd), realOrResolved(folderPath))) {
     db.updateProject(id, { defaultCwd: null });
   }
   for (const track of db.listTracks(id)) {
@@ -969,36 +1293,65 @@ async function registerWorktreeFolder(projectId, { path: folderPath, sourcePath,
 }
 
 /**
- * A folder of the project moved on disk (git worktree move): carry its row,
- * and the default and track cwds that pointed inside it, to the new path.
- * Sessions keep the cwd they ran in; only what starts new sessions moves.
+ * The rows of a folder that is now at another path: its own, the default,
+ * notes and track folders that pointed inside it, and the source of the
+ * worktrees made from a repository inside it. Synchronous, so no other write
+ * can come between the read and these.
  */
-async function moveFolderPath(projectId, fromPath, toPath) {
+function moveFolderRows(projectId, from, to) {
   const row = db.getProject(projectId);
-  if (!row) return { error: 'Project not found' };
-  const from = path.resolve(String(fromPath || ''));
-  const to = path.resolve(String(toPath || ''));
   const moveInside = (cwd) => {
     if (!cwd) return null;
     const resolved = path.resolve(cwd);
-    if (resolved !== from && !isInside(resolved, from)) return null;
+    if (!projectNotes.within(from, resolved)) return null;
     return path.join(to, path.relative(from, resolved));
   };
-  const folder = db.listProjectFolders(projectId).find(f => path.resolve(f.path) === from);
+  const folders = db.listProjectFolders(projectId);
+  const folder = folders.find(f => path.resolve(f.path) === from);
   if (folder) {
+    // A target already attached keeps its own row, unless a worktree moved
+    // there: its mode, source and branch replace a stale row. The new row goes
+    // in before the old one goes out, so a failure cannot leave the folder
+    // detached.
+    const targets = folders.filter(f => f !== folder && projectNotes.samePath(f.path, to));
+    if (folder.mode === 'worktree' || !targets.length) {
+      db.upsertProjectFolder({ ...folder, projectId, path: to });
+      // Another spelling of the target would stay as a second row.
+      for (const stale of targets) if (stale.path !== to) db.deleteProjectFolder(projectId, stale.path);
+    }
     db.deleteProjectFolder(projectId, folder.path);
-    db.upsertProjectFolder({ ...folder, projectId, path: to });
+  }
+  for (const worktree of db.listProjectFolders(projectId)) {
+    const sourcePath = worktree.mode === 'worktree' && moveInside(worktree.sourcePath);
+    if (sourcePath) db.upsertProjectFolder({ ...worktree, projectId, sourcePath });
   }
   const defaultCwd = moveInside(row.defaultCwd);
   if (defaultCwd) db.updateProject(projectId, { defaultCwd });
+  const notesDir = moveInside(row.notesDir);
+  if (notesDir) db.updateProject(projectId, { notesDir });
   for (const track of db.listTracks(projectId)) {
     const cwd = moveInside(track.cwd);
     if (cwd) db.updateTrack(track.id, { cwd });
   }
   db.updateProject(projectId, { modified: new Date().toISOString() });
-  if (folder) await syncProjectBrief(projectId);
+  return { folder: !!folder, notesDir: !!notesDir };
+}
+
+/**
+ * A folder of the project moved on disk (git worktree move): carry its row,
+ * and the default and track cwds that pointed inside it, to the new path.
+ * Sessions keep the cwd they ran in; only what starts new sessions moves.
+ */
+async function moveFolderPath(projectId, fromPath, toPath) {
+  if (!db.getProject(projectId)) return { error: 'Project not found' };
+  const from = path.resolve(String(fromPath || ''));
+  const to = path.resolve(String(toPath || ''));
+  if (from === to) return { ok: true, moved: false, project: loadProjectNode(projectId) };
+  const moved = moveFolderRows(projectId, from, to);
+  if (moved.folder || moved.notesDir) await syncProjectBrief(projectId);
+  if (moved.notesDir) refreshPlanWatchers();
   notifyRendererProjectsChanged();
-  return { ok: true, moved: !!folder, project: loadProjectNode(projectId) };
+  return { ok: true, moved: moved.folder, project: loadProjectNode(projectId) };
 }
 
 // --- Launch context ---
@@ -1610,20 +1963,22 @@ function hasBody(content) {
 function readProjectPlan(projectId) {
   const project = db.getProject(projectId);
   if (!project) return { error: 'Project not found' };
-  const planPath = path.join(project.root, 'plan.md');
-  const trackerPath = path.join(project.root, TRACKER_FILE);
-  const todosPath = path.join(project.root, TODOS_FILE);
-  const trackerText = readTextOrEmpty(trackerPath);
-  const todosText = readTextOrEmpty(todosPath);
+  const planPath = notesPath(project, 'plan.md');
+  const trackerPath = notesPath(project, TRACKER_FILE);
+  const todosPath = notesPath(project, TODOS_FILE);
+  const notes = ['plan.md', TRACKER_FILE, TODOS_FILE].map(name => resolveNote(project, name));
+  const [planNote, trackerNote, todosNote] = notes;
+  const text = (note) => (note.error ? '' : readTextOrEmpty(note.filePath));
   return {
     ok: true,
-    plan: planParser.parsePlan(trackerText),
-    todos: planParser.parseTodos(todosText),
+    plan: planParser.parsePlan(text(trackerNote)),
+    todos: planParser.parseTodos(text(todosNote)),
     links: db.listPlanLinks(projectId),
     planPath, trackerPath, todosPath,
-    hasPlan: hasBody(readTextOrEmpty(planPath)),
-    hasTracker: fs.existsSync(trackerPath),
-    hasTodos: fs.existsSync(todosPath),
+    hasPlan: hasBody(text(planNote)),
+    hasTracker: !trackerNote.error && fs.existsSync(trackerPath),
+    hasTodos: !todosNote.error && fs.existsSync(todosPath),
+    notesError: notes.find(note => note.error)?.error || null,
   };
 }
 
@@ -1633,7 +1988,8 @@ function setPlanItem(projectId, kind, lineNo, done) {
   if (!project) return { error: 'Project not found' };
   const name = PLAN_FILE_BY_KIND[kind];
   if (!name) return { error: `Unknown file: ${kind}` };
-  const filePath = path.join(project.root, name);
+  const { filePath, error } = resolveNote(project, name);
+  if (error) return { error };
   if (!fs.existsSync(filePath)) return { error: `${name} does not exist yet` };
   const result = planParser.toggleLine(fs.readFileSync(filePath, 'utf8'), Number(lineNo), !!done);
   if (!result.ok) return { error: 'That line is not a checkbox' };
@@ -1649,7 +2005,8 @@ function editPlanItem(projectId, kind, lineNo, text) {
   if (!project) return { error: 'Project not found' };
   const name = PLAN_FILE_BY_KIND[kind];
   if (!name) return { error: `Unknown file: ${kind}` };
-  const filePath = path.join(project.root, name);
+  const { filePath, error } = resolveNote(project, name);
+  if (error) return { error };
   if (!fs.existsSync(filePath)) return { error: `${name} does not exist yet` };
   if (!String(text || '').trim()) return { error: 'Nothing to save' };
   const result = planParser.setLineText(fs.readFileSync(filePath, 'utf8'), Number(lineNo), text);
@@ -1667,10 +2024,12 @@ function appendPlanItem(projectId, kind, text) {
   if (!name) return { error: `Unknown file: ${kind}` };
   const clean = String(text || '').trim();
   if (!clean) return { error: 'Nothing to add' };
-  const filePath = path.join(project.root, name);
+  const { filePath, error } = prepareNoteWrite(project, name);
+  if (error) return { error };
   const heading = `${project.name} ${kind === 'plan' ? 'plan tracker' : 'todos'}`;
-  const content = planParser.appendItem(readTextOrEmpty(filePath), clean, heading);
-  fs.writeFileSync(filePath, content, 'utf8');
+  const exists = fs.existsSync(filePath);
+  const content = planParser.appendItem(exists ? fs.readFileSync(filePath, 'utf8') : '', clean, heading);
+  fs.writeFileSync(filePath, content, { encoding: 'utf8', flag: exists ? 'w' : 'wx' });
   planWatchers.get(projectId)?.snapshots.set(name, content);
   return { ok: true };
 }
@@ -1691,11 +2050,16 @@ function adoptPlan(projectId, filename, { replace = false } = {}) {
   if (!project) return { error: 'Project not found' };
   const source = path.join(plansDir, path.basename(String(filename || '')));
   if (!fs.existsSync(source)) return { error: 'That plan file no longer exists' };
-  const target = path.join(project.root, 'plan.md');
-  if (!replace && hasBody(readTextOrEmpty(target))) {
+  const current = resolveNote(project, 'plan.md');
+  if (current.error) return { error: current.error };
+  if (!replace && hasBody(readTextOrEmpty(current.filePath))) {
     return { error: 'plan.md already has content', exists: true };
   }
-  try { fs.copyFileSync(source, target); } catch (err) { return { error: err.message }; }
+  const note = prepareNoteWrite(project, 'plan.md');
+  if (note.error) return { error: note.error };
+  const target = note.filePath;
+  const mode = fs.existsSync(target) ? 0 : fs.constants.COPYFILE_EXCL;
+  try { fs.copyFileSync(source, target, mode); } catch (err) { return { error: err.message }; }
   notifyRendererProjectsChanged();
   return { ok: true, planPath: target };
 }
@@ -1703,7 +2067,11 @@ function adoptPlan(projectId, filename, { replace = false } = {}) {
 // The watcher: one fs.watch per project folder, looking only at the two
 // checklist files. When a tick appears that the page did not make, the most
 // recently started running session of that project gets the credit.
-const planWatchers = new Map(); // projectId → { watcher, snapshots: Map<name, content> }
+//
+// Notes kept in a repository are polled instead (fs.watchFile): a checkout
+// deletes and recreates docs/switchboard, or it does not exist yet, and a
+// folder watch would be lost, or hold the folder open on Windows.
+const planWatchers = new Map(); // projectId → { notesDir, polled, snapshots: Map<name, content>, close() }
 let planCtx = null;             // { activeSessions, send }
 
 function initPlanWatch(ctx) {
@@ -1714,28 +2082,26 @@ function initPlanWatch(ctx) {
 function refreshPlanWatchers() {
   if (!planCtx) return;
   const rows = db.listProjects();
-  const live = new Set(rows.map(r => r.id));
+  const byId = new Map(rows.map(r => [r.id, r]));
   for (const [id, entry] of planWatchers) {
-    if (live.has(id)) continue;
-    try { entry.watcher.close(); } catch {}
+    const row = byId.get(id);
+    if (row && (row.notesDir || null) === entry.notesDir) continue;
+    try { entry.close(); } catch {}
     planWatchers.delete(id);
   }
   for (const row of rows) {
-    if (planWatchers.has(row.id) || !isDirectory(row.root)) continue;
-    startPlanWatcher(row);
+    if (planWatchers.has(row.id)) continue;
+    if (row.notesDir) startNotesPoll(row);
+    else if (isDirectory(row.root)) startPlanWatcher(row);
   }
 }
 
-function startPlanWatcher(row) {
-  const snapshots = new Map();
-  for (const name of [TRACKER_FILE, TODOS_FILE]) snapshots.set(name, readTextOrEmpty(path.join(row.root, name)));
+/** Collects changed file names and handles them once the writes settle. */
+function changeQueue(projectId) {
   const pending = new Set();
   let timer = null;
-  let watcher;
-  try {
-    watcher = fs.watch(row.root, (_event, filename) => {
-      const name = String(filename || '');
-      if (name !== TRACKER_FILE && name !== TODOS_FILE) return;
+  return {
+    push(name) {
       pending.add(name);
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -1743,16 +2109,55 @@ function startPlanWatcher(row) {
         const names = [...pending];
         pending.clear();
         for (const n of names) {
-          try { onPlanFileChanged(row.id, n); } catch (err) { log.error?.('[projects] plan watch failed', err); }
+          try { onPlanFileChanged(projectId, n); } catch (err) { log.error?.('[projects] plan watch failed', err); }
         }
       }, 300);
+    },
+    cancel() { if (timer) clearTimeout(timer); },
+  };
+}
+
+function startPlanWatcher(row) {
+  const snapshots = new Map();
+  for (const name of [TRACKER_FILE, TODOS_FILE]) snapshots.set(name, readTextOrEmpty(path.join(row.root, name)));
+  const queue = changeQueue(row.id);
+  let watcher;
+  try {
+    watcher = fs.watch(row.root, (_event, filename) => {
+      const name = String(filename || '');
+      if (name !== TRACKER_FILE && name !== TODOS_FILE) return;
+      queue.push(name);
     });
   } catch (err) {
     log.error?.(`[projects] could not watch ${row.root}`, err);
     return;
   }
   watcher.on('error', (err) => log.error?.(`[projects] watcher error for ${row.root}`, err));
-  planWatchers.set(row.id, { watcher, snapshots });
+  planWatchers.set(row.id, { notesDir: null, polled: false, snapshots, close() { queue.cancel(); watcher.close(); } });
+}
+
+function startNotesPoll(row) {
+  const snapshots = new Map();
+  const queue = changeQueue(row.id);
+  // plan.md too: after a checkout the page has to redraw whatever moved.
+  const watched = ['plan.md', TRACKER_FILE, TODOS_FILE].map(name => {
+    // null: no file yet. Its ticks will not be anyone's work when it shows up.
+    snapshots.set(name, readNoteText(row, name));
+    const filePath = notesPath(row, name);
+    const listener = (current, previous) => {
+      // fs.watchFile reports a missing file once when it starts.
+      if (current.mtimeMs || previous.mtimeMs) queue.push(name);
+    };
+    fs.watchFile(filePath, { interval: notePollMs }, listener);
+    return [filePath, listener];
+  });
+  planWatchers.set(row.id, {
+    notesDir: row.notesDir, polled: true, snapshots,
+    close() {
+      queue.cancel();
+      for (const [filePath, listener] of watched) fs.unwatchFile(filePath, listener);
+    },
+  });
 }
 
 /** The running session of a project that most recently started, or null. */
@@ -1770,23 +2175,28 @@ function onPlanFileChanged(projectId, name) {
   const project = db.getProject(projectId);
   const entry = planWatchers.get(projectId);
   if (!project || !entry) return;
-  const next = readTextOrEmpty(path.join(project.root, name));
-  const prev = entry.snapshots.get(name) || '';
-  entry.snapshots.set(name, next);
-  if (next === prev) return;
-  const before = planParser.tickedTexts(prev);
-  const newly = [...planParser.tickedTexts(next)].filter(text => !before.has(text));
+  const text = readNoteText(project, name);
+  const next = text ?? '';
+  const before = entry.snapshots.get(name);
+  const unknown = entry.polled && before === null;
+  const prev = before || '';
+  // A note a checkout removed keeps its last snapshot, so its return does not
+  // count every ticked item as new. The page is still told: it did change.
+  if (!entry.polled || text !== null) entry.snapshots.set(name, next);
+  if (next === prev && !entry.polled) return;
+  const ticked = planParser.tickedTexts(prev);
+  const newly = unknown || name === 'plan.md' ? [] : [...planParser.tickedTexts(next)].filter(item => !ticked.has(item));
   if (newly.length) {
     const sessionId = runningProjectSession(projectId);
     if (sessionId) {
-      for (const text of newly) recordPlanLink(projectId, name === TRACKER_FILE ? 'plan' : 'todos', text, sessionId, 'ticked');
+      for (const item of newly) recordPlanLink(projectId, name === TRACKER_FILE ? 'plan' : 'todos', item, sessionId, 'ticked');
     }
   }
   planCtx.send?.('project-plan-changed', projectId);
 }
 
 function stopPlanWatchers() {
-  for (const entry of planWatchers.values()) { try { entry.watcher.close(); } catch {} }
+  for (const entry of planWatchers.values()) { try { entry.close(); } catch {} }
   planWatchers.clear();
   // Until initPlanWatch is called again, creating a project starts no watcher
   // (a stray fs.watch keeps a process alive).
@@ -1889,6 +2299,7 @@ async function projectGitGraphFileDiffBetween(projectId, folderPath, fromRev, to
 }
 
 module.exports = {
+  agentInstructions, writeAgentInstructions, addInstructionsReference,
   init,
   projectsRoot, slugify, uniqueSlug, defaultBrief,
   createProject, updateProject, deleteProject, attachFolder, detachFolder,
@@ -1897,11 +2308,12 @@ module.exports = {
   projectGitGraphFileAtRevision, projectGitGraphFileDiffBetween,
   syncProjectBrief, syncAllProjectBriefs, saveBrief, createProjectFile, addProjectFiles, listAddedFiles, listRecentProjectFiles,
   launchContext, mergeAddDirs, worktreeParentFor,
-  PROJECT_FILES, ADDED_FILES_DIR,
+  PROJECT_FILES, ADDED_FILES_DIR, notesPath, readNote, saveNote, notesDetachError,
   readProjectPlan, setPlanItem, appendPlanItem, recordPlanLink, adoptPlan,
   initPlanWatch, refreshPlanWatchers, stopPlanWatchers,
   listTemplates, templatesRoot, renderTemplateText, editPlanItem,
   listEnvFiles, defaultEnvSelection, copyEnvFiles,
+  notesFolderPreview, setNotesFolder,
   registerWorktreeFolder, moveFolderPath, realOrResolved, isInside,
   createTrack, updateTrack, deleteTrack,
   listSchedules, createSchedule, updateSchedule, deleteSchedule, resolveScheduleLaunch, resolveScheduleContext,

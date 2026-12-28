@@ -87,6 +87,8 @@ function buildPlanItem(plan) {
 }
 
 async function adoptPlanInto(project, plan) {
+  // A repository on another branch: adding plan.md there takes consent.
+  if (!await confirmNotesAdd(project)) return;
   let result = await window.api.adoptPlan(project.id, plan.filename);
   if (result?.exists && confirm(`${project.name} already has a plan.md with content.\n\nReplace it with "${plan.title}"?`)) {
     result = await window.api.adoptPlan(project.id, plan.filename, { replace: true });

@@ -180,7 +180,7 @@ function createTaskManager(options) {
     resetRun(run);
     try {
       const spec = spawnSpec(task, run.projectPath);
-      logger.info(`[task] ${task.label}: ${spec.executable} ${spec.args.join(' ')}`);
+      logger.info(`[task] ${task.label}: ${spec.executable} ${[].concat(spec.args).join(' ')}`);
       run.process = spawnPty.spawn(spec.executable, spec.args, {
         name: 'xterm-256color',
         cols: 120,

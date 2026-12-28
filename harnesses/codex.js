@@ -14,6 +14,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { scanLines } = require('../jsonl-scan');
+const { hasWindowsSandbox } = require('./codex-windows-sandbox');
+const { positionalPrompt } = require('./positional-prompt');
 
 const id = 'codex';
 const label = 'Codex';
@@ -544,6 +546,34 @@ function classifyNotification(message) {
 
 // --- Launch ---
 
+function readConfigFile() {
+  return fs.readFileSync(path.join(codexHome(), 'config.toml'), 'utf8');
+}
+
+/**
+ * Will codex accept extra writable roots for this launch?
+ *
+ * --add-dir makes codex exit with code 1 when it cannot grant them ("effective
+ * permissions do not allow additional writable roots"), so anything doubtful
+ * answers no. Nothing here widens what the user's own config allows.
+ */
+function canAddDirs({ isNew, options }, { platform, readConfig }) {
+  // `codex resume` and `codex fork` refuse the flag since codex 0.178, in every
+  // mode (openai/codex#69148).
+  if (!isNew || options.forkFrom || options.dangerouslySkipPermissions) return false;
+  if (options.codexSandbox === 'danger-full-access') return true;
+  // Read-only, the default, can already read every path.
+  if (options.codexSandbox !== 'workspace-write') return false;
+  if (platform !== 'win32') return true;
+  // On Windows, codex silently turns workspace-write into read-only when no
+  // Windows sandbox is configured.
+  try {
+    return hasWindowsSandbox(readConfig());
+  } catch {
+    return false;
+  }
+}
+
 const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const APPROVAL_POLICIES = new Set(['on-request', 'never']);
 // Reasoning efforts across codex's model catalog. Codex has no --effort flag:
@@ -584,16 +614,18 @@ function readModelCatalog() {
 /**
  * Argv for the codex binary.
  *
- * `codex resume <id>` accepts the same flags as a fresh launch, so the option
- * mapping is shared. Claude-only keys in the options bag (permissionMode,
- * worktree, chrome, appendSystemPrompt) are ignored rather than translated —
- * codex has no equivalent, and passing an unknown flag fails the launch.
+ * `codex resume <id>` accepts the same flags as a fresh launch, --add-dir
+ * apart, so the option mapping is shared. Claude-only keys in the options bag
+ * (permissionMode, worktree, chrome, appendSystemPrompt) are ignored rather
+ * than translated — codex has no equivalent, and passing an unknown flag fails
+ * the launch.
  *
  * Enumerated values are checked against what the CLI accepts instead of being
  * interpolated blind: these come from stored settings, which can outlive the
  * codex version that understood them.
  */
-function buildLaunchArgs({ sessionId, isNew, options }) {
+function buildLaunchArgs({ sessionId, isNew, options },
+  { platform = process.platform, readConfig = readConfigFile } = {}) {
   // Switchboard needs OSC 9 to know when a session finishes a turn or blocks on
   // the user, and codex only emits it when notifications are on. Forced for the
   // same reason main.js forces TERM_PROGRAM=iTerm.app for Claude: the signal is
@@ -634,14 +666,7 @@ function buildLaunchArgs({ sessionId, isNew, options }) {
     if (REASONING_EFFORTS.has(options.codexEffort)) {
       args.push('-c', `model_reasoning_effort="${options.codexEffort}"`);
     }
-    // --add-dir names extra writable roots, and codex refuses to start when
-    // the sandbox cannot grant them ("effective permissions do not allow
-    // additional writable roots"). Read-only, the default, can already read
-    // every path, and the bypass flag can already write everywhere, so the
-    // dirs only go on the command line for the two modes that take them.
-    const canAddDirs = !options.dangerouslySkipPermissions &&
-      (options.codexSandbox === 'workspace-write' || options.codexSandbox === 'danger-full-access');
-    if (options.addDirs && canAddDirs) {
+    if (options.addDirs && canAddDirs({ isNew, options }, { platform, readConfig })) {
       const dirs = String(options.addDirs).split(',').map(d => d.trim()).filter(Boolean);
       for (const dir of dirs) {
         args.push('--add-dir', dir);
@@ -652,7 +677,7 @@ function buildLaunchArgs({ sessionId, isNew, options }) {
   // A first prompt, as codex's positional argument. Fresh sessions only; a
   // resume or fork already has a conversation.
   if (isNew && !options?.forkFrom && options?.initialPrompt) {
-    args.push(String(options.initialPrompt));
+    args.push(positionalPrompt(options.initialPrompt));
   }
 
   return args;

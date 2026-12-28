@@ -5,6 +5,12 @@ const {
   PRESETS, dueThisMinute, nextDueAt, missedRun, describeTiming, presetFromCron, describeNextRun,
 } = require('../public/schedule-time');
 
+// The expectations below are en-US; the product follows the user's locale.
+for (const name of ['toLocaleTimeString', 'toLocaleDateString']) {
+  const original = Date.prototype[name];
+  Date.prototype[name] = function (locales, options) { return original.call(this, locales ?? 'en-US', options); };
+}
+
 // Local-time dates, because a schedule's "9:00" is the user's 9:00.
 const at = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi, 0, 0);
 const WED_0900 = at(2026, 9, 9, 9, 0);   // Wednesday

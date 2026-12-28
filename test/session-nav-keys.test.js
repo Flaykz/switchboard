@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const read = name => fs.readFileSync(path.join(__dirname, '../public', name), 'utf8');
+const read = name => fs.readFileSync(path.join(__dirname, '../public', name), 'utf8').replace(/\r\n/g, '\n');
 const grid = read('grid-view.js');
 const navSource = grid.slice(grid.indexOf('// The session rows in the order the user sees them.'));
 const terminal = read('terminal-manager.js');

@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('path');
 
 const claude = require('../harnesses/claude');
 const { getHarness, DEFAULT_HARNESS, availableHarnesses } = require('../harnesses');
@@ -50,7 +51,7 @@ test('--worktree is dropped on resume, kept on a new session', () => {
   const fresh = claude.buildLaunchArgs({
     sessionId: 'a', isNew: true, options: { worktree: true, worktreeName: 'wt' },
   });
-  assert.deepEqual(fresh, ['--session-id', 'a', '--worktree', 'wt']);
+  assert.deepEqual(fresh, ['--worktree', 'wt', '--session-id', 'a']);
 });
 
 test('addDirs splits on commas and trims, skipping empties', () => {
@@ -108,7 +109,7 @@ test('transcriptPath prefers a stored sessionFile over reconstructing one', () =
     '/stored/x.jsonl'
   );
   assert.ok(
-    claude.transcriptPath({ sessionId: 'a', folder: 'f' }).endsWith('/f/a.jsonl')
+    claude.transcriptPath({ sessionId: 'a', folder: 'f' }).endsWith(path.join('f', 'a.jsonl'))
   );
 });
 
@@ -353,4 +354,17 @@ test('initialPrompt is the last positional argument for a fresh session only', (
   assert.ok(!resumed.includes('Work on phase 2'), 'a resume keeps its conversation');
   const forked = H.buildLaunchArgs({ sessionId: 'new', isNew: true, options: { forkFrom: 'src', initialPrompt: 'x' } });
   assert.ok(!forked.includes('x'), 'a fork carries its parent prompt');
+});
+
+test('a first prompt is never read as an option or a subcommand', () => {
+  const last = initialPrompt => claude.buildLaunchArgs({ sessionId: 'abc', isNew: true, options: { initialPrompt } }).at(-1);
+  for (const prompt of ['- fix the login', '--help', '--', 'update', 'mcp-server']) assert.equal(last(prompt), ' ' + prompt);
+  for (const prompt of ['Fix the login', '/review', 'fix -x', ' -x']) assert.equal(last(prompt), prompt);
+  // The shell quoting drops a NUL, which must not uncover a dash.
+  assert.equal(last('\0--help'), ' --help');
+});
+
+test('--worktree without a name cannot take the first prompt as its name', () => {
+  const args = claude.buildLaunchArgs({ sessionId: 's', isNew: true, options: { worktree: true, initialPrompt: 'fix the login' } });
+  assert.deepEqual(args, ['--worktree', '--session-id', 's', 'fix the login']);
 });
