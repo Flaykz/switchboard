@@ -190,8 +190,8 @@ function scheduleChipHtml(session, { compact = false } = {}) {
   const at = Date.parse(session.scheduledAt || '');
   const when = Number.isFinite(at) ? new Date(at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
   const title = `Started by the scheduled task “${name}”` + (Number.isFinite(at) ? ` at ${new Date(at).toLocaleString()}` : '');
-  if (compact) return `<span class="pane-tag pane-tag--schedule pane-tag--icon" title="${escapeHtml(title)}">${PICONS.clock(11)}</span>`;
-  return `<span class="pane-tag pane-tag--schedule" title="${escapeHtml(title)}">${PICONS.clock(9)}${escapeHtml(name)}${when ? ` · ${escapeHtml(when)}` : ''}</span>`;
+  if (compact) return `<span class="pane-tag pane-tag--schedule pane-tag--icon" title="${escapeAttr(title)}">${PICONS.clock(11)}</span>`;
+  return `<span class="pane-tag pane-tag--schedule" title="${escapeAttr(title)}">${PICONS.clock(9)}${escapeHtml(name)}${when ? ` · ${escapeHtml(when)}` : ''}</span>`;
 }
 
 // --- The dialog ---
@@ -232,7 +232,7 @@ function showScheduleDialog({ schedule = null, projectId = null, trackId = null,
     <h3>${editing ? 'Edit scheduled task' : 'New scheduled task'} — ${escapeHtml(where)}</h3>
     <div class="settings-field settings-field-wide">
       <div class="settings-field-info"><span class="settings-label">Name</span></div>
-      <div class="settings-field-control"><input type="text" class="settings-input" id="sd-name" placeholder="e.g. Morning digest" value="${escapeHtml(schedule?.name || '')}"></div>
+      <div class="settings-field-control"><input type="text" class="settings-input" id="sd-name" placeholder="e.g. Morning digest" value="${escapeAttr(schedule?.name || '')}"></div>
     </div>
     ${isProject ? `
     <div class="settings-field">
@@ -240,7 +240,7 @@ function showScheduleDialog({ schedule = null, projectId = null, trackId = null,
       <div class="settings-field-control">
         <select class="settings-select" id="sd-track">
           <option value="">General</option>
-          ${tracks.map(t => `<option value="${escapeHtml(t.id)}" ${(editing ? schedule.trackId : trackId) === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
+          ${tracks.map(t => `<option value="${escapeAttr(t.id)}" ${(editing ? schedule.trackId : trackId) === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
         </select>
       </div>
     </div>` : ''}

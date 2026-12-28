@@ -566,7 +566,7 @@ function buildSessionRow(project, session, { showTrack = true, className = 'pane
   // Started by a scheduled task: which one, and when it fired.
   if (session.scheduleId && typeof scheduleChipHtml === 'function') parts.push(scheduleChipHtml(session));
   // The CLI mark, same as the status bar: the logo says which CLI, no word needed.
-  parts.push(`<span class="pane-cli-icon${session.runtime === 'codex' ? ' is-codex' : ''}${session.type === 'terminal' ? ' is-terminal' : ''}" title="${escapeHtml(cliLabel(session))}">${cliIcon(session, 12)}</span>`);
+  parts.push(`<span class="pane-cli-icon${session.runtime === 'codex' ? ' is-codex' : ''}${session.type === 'terminal' ? ' is-terminal' : ''}" title="${escapeAttr(cliLabel(session))}">${cliIcon(session, 12)}</span>`);
   // The last message's time, the same as the Sessions tab. A session with no
   // transcript yet shows when it started.
   parts.push(`<span>${escapeHtml(formatDate(new Date(session.modified || sessionEventTime(session))))}</span>`);
@@ -1244,7 +1244,7 @@ function folderSettingsText(project, folder) {
 function folderChipHtml(project, folder) {
   const isWorktree = folder.mode === 'worktree';
   const icon = isWorktree ? PICONS.branch(12) : PICONS.folder(12);
-  return `<span class="ws-chip mono ${isWorktree ? 'ws-chip--worktree' : ''}" data-path="${escapeHtml(folder.path)}" title="${escapeHtml(folder.path)}">${icon}<span class="ws-chip-label">${escapeHtml(folderChipLabel(project, folder))}</span></span>`;
+  return `<span class="ws-chip mono ${isWorktree ? 'ws-chip--worktree' : ''}" data-path="${escapeAttr(folder.path)}" title="${escapeAttr(folder.path)}">${icon}<span class="ws-chip-label">${escapeHtml(folderChipLabel(project, folder))}</span></span>`;
 }
 
 /** Fetch git state for the project's folders unless the cache is fresh and covers every folder. Resolves true when something changed. */
@@ -1295,7 +1295,7 @@ function renderOverview() {
           </div>
         </div>
         <div class="ws-actions">
-          <button type="button" class="ws-btn project-task-btn" id="ws-tasks" data-project-id="${project.id}" data-project-path="${escapeHtml(project.root)}" data-project-paths="${escapeHtml(taskPseudoProject(project).projectPaths.join('\n'))}">${PICONS.play(12)}<span>Tasks</span><span class="project-task-count ws-badge" ${running ? '' : 'style="display:none"'}>${running || ''}</span></button>
+          <button type="button" class="ws-btn project-task-btn" id="ws-tasks" data-project-id="${project.id}" data-project-path="${escapeAttr(project.root)}" data-project-paths="${escapeAttr(taskPseudoProject(project).projectPaths.join('\n'))}">${PICONS.play(12)}<span>Tasks</span><span class="project-task-count ws-badge" ${running ? '' : 'style="display:none"'}>${running || ''}</span></button>
           ${scheduleButtonHtml(project, 'ws-schedules')}
           <button type="button" class="ws-btn ws-btn--primary" id="ws-new">${PICONS.plus(12)}<span>New session</span>${PICONS.chevronDown(11)}</button>
           <button type="button" class="ws-btn ws-btn--icon" id="ws-more" title="More">${PICONS.dots(14)}</button>
@@ -1401,7 +1401,7 @@ function buildTrackCard(project, track) {
     `<span class="tcard-meta mono">${track ? escapeHtml(cwdLabel) : 'sessions not in a track'}</span>` +
     (collapsed && sessions.length ? `<span class="tcard-meta">${sessions.length} session${sessions.length === 1 ? '' : 's'}</span>` : '') +
     `<span class="ws-flex"></span>` +
-    (track?.cli ? `<span class="ws-chip ws-chip--cli ${track.cli}" title="${escapeHtml(track.cli === 'codex' ? 'Codex' : 'Claude')}">${track.cli === 'codex' ? ICONS.codex(12) : ICONS.claude(12)}</span>` : '') +
+    (track?.cli ? `<span class="ws-chip ws-chip--cli ${track.cli}" title="${escapeAttr(track.cli === 'codex' ? 'Codex' : 'Claude')}">${track.cli === 'codex' ? ICONS.codex(12) : ICONS.claude(12)}</span>` : '') +
     `<button type="button" class="ws-ghost ws-ghost--sm tcard-new">${PICONS.plus(11)}<span>New session</span></button>` +
     (track ? `<button type="button" class="tcard-more" title="Track menu">${PICONS.dots(13)}</button>` : '');
   card.appendChild(head);
@@ -2554,7 +2554,7 @@ function recentFilesHtml(project) {
   if (!entry.files.length) return '<div class="ws-card-text muted">Nothing yet besides the brief. Files you or a session add to the project folder show up here.</div>';
   return entry.files.map(file => {
     const dir = file.relativePath.slice(0, file.relativePath.length - file.name.length).replace(/[\\/]$/, '');
-    return `<button type="button" class="ws-frow ws-recent-file" data-rel="${escapeHtml(file.relativePath)}" title="${escapeHtml(file.relativePath)}">` +
+    return `<button type="button" class="ws-frow ws-recent-file" data-rel="${escapeAttr(file.relativePath)}" title="${escapeAttr(file.relativePath)}">` +
       `<span class="ws-frow-icon">${PICONS.file(13)}</span>` +
       `<span class="ws-recent-file-name">${escapeHtml(file.name)}</span>` +
       (dir ? `<span class="ws-recent-file-dir">${escapeHtml(dir)}</span>` : '') +
@@ -2612,7 +2612,7 @@ function renderSideCards(project, side) {
     <div class="ws-card">
       <div class="ws-card-h"><span class="ws-card-title">Attached Folders</span><span class="ws-flex"></span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-folders-add">${PICONS.plus(11)}<span>Attach</span></button></div>
       ${(project.folders || []).length ? (project.folders || []).map(f => `
-        <div class="ws-frow" data-path="${escapeHtml(f.path)}" data-detail="mode" title="${escapeHtml(f.path)}">
+        <div class="ws-frow" data-path="${escapeAttr(f.path)}" data-detail="mode" title="${escapeAttr(f.path)}">
           <span class="ws-frow-icon ${f.mode === 'worktree' ? 'is-worktree' : ''}">${f.mode === 'worktree' ? PICONS.branch(13) : PICONS.folder(13)}</span>
           <span class="ws-frow-name">${escapeHtml(pathBasename(f.path))}</span>
           <span class="ws-card-meta mono ws-frow-mode">${escapeHtml(folderModeText(project, f))}</span>${f === splitFolders(project).working ? '<span class="ws-flex"></span><span class="ws-card-meta ws-frow-tag">working directory</span>' : ''}
@@ -2625,7 +2625,7 @@ function renderSideCards(project, side) {
         <span><span class="ws-added-drop-label">Drop files here</span><span class="ws-added-drop-hint">Copied into added-files/ in the project folder</span></span>
       </div>
       ${addedFiles.length ? `<div class="ws-added-list">${addedFiles.map(file => `
-        <div class="ws-added-file" title="${escapeHtml(file.relativePath)}">
+        <div class="ws-added-file" title="${escapeAttr(file.relativePath)}">
           <span class="ws-frow-icon">${PICONS.file(13)}</span>
           <span class="ws-added-file-name">${escapeHtml(file.name)}</span>
         </div>`).join('')}</div>` : ''}
@@ -2700,11 +2700,11 @@ function renderSettings(project, body) {
       <div class="ws-card">
         <div class="ws-row">
           <div class="ws-row-k"><b>Name</b></div>
-          <div class="ws-row-v"><input type="text" class="ws-input" id="ws-set-name" value="${escapeHtml(project.name)}" spellcheck="false"><span class="ws-saved" id="ws-set-name-saved">${PICONS.check(11)}<span>Saved</span></span></div>
+          <div class="ws-row-v"><input type="text" class="ws-input" id="ws-set-name" value="${escapeAttr(project.name)}" spellcheck="false"><span class="ws-saved" id="ws-set-name-saved">${PICONS.check(11)}<span>Saved</span></span></div>
         </div>
         <div class="ws-row">
           <div class="ws-row-k"><b>Project folder</b><span>${project.notesDir ? 'The brief and memory live here.' : 'The brief, plan and todos live here.'}</span></div>
-          <div class="ws-row-v"><span class="mono ws-path ws-path--clip" title="${escapeHtml(project.root)}">${escapeHtml(shortPathLabel(project.root))}</span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-open">${PICONS.open(12)}<span>Open</span></button></div>
+          <div class="ws-row-v"><span class="mono ws-path ws-path--clip" title="${escapeAttr(project.root)}">${escapeHtml(shortPathLabel(project.root))}</span><button type="button" class="ws-ghost ws-ghost--sm" id="ws-set-open">${PICONS.open(12)}<span>Open</span></button></div>
         </div>
         <div class="ws-row">
           <div class="ws-row-k"><b>Plan and todos</b><span id="ws-set-notes-state"></span></div>
@@ -2724,7 +2724,7 @@ function renderSettings(project, body) {
         <div class="ws-row" id="ws-set-branch-row">
           <div class="ws-row-k"><b>Worktree branch</b><span id="ws-set-branch-help"></span></div>
           <div class="ws-row-v">
-            <input type="text" class="ws-input mono" id="ws-set-branch" value="${escapeHtml(project.branchName || '')}" placeholder="${escapeHtml(project.slug)}" spellcheck="false" title="Enter or click away to save">
+            <input type="text" class="ws-input mono" id="ws-set-branch" value="${escapeAttr(project.branchName || '')}" placeholder="${escapeAttr(project.slug)}" spellcheck="false" title="Enter or click away to save">
             <span class="ws-saved" id="ws-set-branch-saved">${PICONS.check(11)}<span>Saved</span></span>
             <label class="ws-check ws-check--switch"><input type="checkbox" class="ws-switch-input" id="ws-set-shared" ${shared ? 'checked' : ''}><span class="ws-switch"></span>Same in every repo</label>
           </div>
@@ -2896,7 +2896,7 @@ function buildTrackSettingsRow(project, track) {
   const colors = trackColors(project, track);
   row.innerHTML = `
     <span class="ws-trow-dot" style="background:${colors.fg}"></span>
-    <input type="text" class="ws-input ws-trow-name" value="${escapeHtml(track.name)}" spellcheck="false" title="Rename (Enter or click away to save)">
+    <input type="text" class="ws-input ws-trow-name" value="${escapeAttr(track.name)}" spellcheck="false" title="Rename (Enter or click away to save)">
     <span class="ws-trow-cwd"></span>
     <select class="ws-select ws-trow-cli" title="CLI for new sessions"></select>
     <button type="button" class="ws-ghost ws-ghost--sm ws-trow-status">${track.status === 'done' ? 'Reopen' : 'Done'}</button>
@@ -2949,7 +2949,7 @@ function renderStrip(project) {
     <span class="strip-name">${escapeHtml(project.name)}</span>
     ${branch ? `<span class="strip-branch mono">${PICONS.branch(11)}<span>${escapeHtml(branch)}</span></span>` : ''}
     <span class="ws-flex"></span>
-    <button type="button" class="ws-btn ws-btn--sm project-task-btn" id="strip-tasks" data-project-id="${project.id}" data-project-path="${escapeHtml(project.root)}" data-project-paths="${escapeHtml(taskPseudoProject(project).projectPaths.join('\n'))}">${PICONS.play(11)}<span>Tasks</span><span class="project-task-count ws-badge" ${running ? '' : 'style="display:none"'}>${running || ''}</span></button>
+    <button type="button" class="ws-btn ws-btn--sm project-task-btn" id="strip-tasks" data-project-id="${project.id}" data-project-path="${escapeAttr(project.root)}" data-project-paths="${escapeAttr(taskPseudoProject(project).projectPaths.join('\n'))}">${PICONS.play(11)}<span>Tasks</span><span class="project-task-count ws-badge" ${running ? '' : 'style="display:none"'}>${running || ''}</span></button>
     ${scheduleButtonHtml(project, 'strip-schedules', true)}
     <button type="button" class="ws-btn ws-btn--sm ws-btn--primary" id="strip-new">${PICONS.plus(11)}<span>New session</span>${PICONS.chevronDown(10)}</button>
     <button type="button" class="ws-btn ws-btn--sm ws-btn--icon" id="strip-more" title="More">${PICONS.dots(13)}</button>`;
@@ -3616,7 +3616,7 @@ function showPromptDialog({ title, label, value = '', placeholder = '', confirm 
     dialog.innerHTML = `
       <h3>${escapeHtml(title)}</h3>
       ${label ? `<label class="new-project-label">${escapeHtml(label)}</label>` : ''}
-      <div class="folder-input-row"><input type="${escapeHtml(type)}" id="ws-prompt-input" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}"${min ? ` min="${escapeHtml(min)}"` : ''}></div>
+      <div class="folder-input-row"><input type="${escapeAttr(type)}" id="ws-prompt-input" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(placeholder)}" value="${escapeAttr(value)}"${min ? ` min="${escapeAttr(min)}"` : ''}></div>
       ${help ? `<div class="add-project-hint" style="margin-top:8px;">${escapeHtml(help)}</div>` : ''}
       <div class="add-project-actions">
         <button class="add-project-cancel-btn" type="button">Cancel</button>
@@ -3874,7 +3874,7 @@ function confirmMarkDone(project, { running, schedules, worktrees }) {
       <div class="done-choice" role="radiogroup">
         <label class="done-choice-opt"><input type="radio" name="done-wt" value="keep" checked><span><b>Keep on disk</b><span class="done-choice-help">Reopen the project any time and pick up where you left off.</span></span></label>
         <label class="done-choice-opt"><input type="radio" name="done-wt" value="delete"><span><b>Delete the ${plural}</b><span class="done-choice-help">Removes ${n === 1 ? 'this folder' : 'these folders'}. Branches and their commits stay.</span>
-          <span class="done-choice-paths mono">${worktrees.map(w => `<span title="${escapeHtml(w.path)}">${escapeHtml(shortPathLabel(w.path))}${w.dirty ? '<em> · uncommitted changes</em>' : ''}</span>`).join('')}</span></span></label>
+          <span class="done-choice-paths mono">${worktrees.map(w => `<span title="${escapeAttr(w.path)}">${escapeHtml(shortPathLabel(w.path))}${w.dirty ? '<em> · uncommitted changes</em>' : ''}</span>`).join('')}</span></span></label>
       </div>
       ${dirty.length ? `<div class="done-choice-warn" hidden>${dirty.length === n && n === 1 ? 'It has' : `${dirty.length} of them ${dirty.length === 1 ? 'has' : 'have'}`} uncommitted changes. Deleting loses them.</div>` : ''}`);
   }

@@ -57,6 +57,16 @@ function readSmallFile(filePath) {
   } catch { return null; }
 }
 
+/**
+ * Whether a path read from a .git file may be opened. On Windows merely
+ * touching \\server\share sends the user's credentials there, so a checkout may
+ * only name a network or device path on the share it is on itself.
+ */
+function mayFollow(target, dir) {
+  const root = path.parse(target).root.toLowerCase();
+  return !/^[\\/]{2}/.test(root) || root === path.parse(dir).root.toLowerCase();
+}
+
 /** What the .git entry of exactly this directory says, or null when it has none. */
 function readGitEntry(dir) {
   const entry = path.join(dir, '.git');
@@ -66,9 +76,12 @@ function readGitEntry(dir) {
   const gitdir = readSmallFile(entry)?.match(/^gitdir:\s*(.+)$/m)?.[1];
   if (!gitdir) return null;
   const admin = path.resolve(dir, gitdir.trim());
+  if (!mayFollow(admin, dir)) return null;
   // Only a linked worktree has a commondir; a submodule does not.
   const common = readSmallFile(path.join(admin, 'commondir'));
-  const commonDir = realOrResolved(common ? path.resolve(admin, common) : admin);
+  const commonPath = common ? path.resolve(admin, common) : admin;
+  if (!mayFollow(commonPath, dir)) return null;
+  const commonDir = realOrResolved(commonPath);
   // `linked` is what the .git file claims, enough to leave checkouts out.
   // `registered`, needed to hand a session to a project, is git's own word.
   return { top: dir, commonDir, linked: !!common, registered: !!common && isRegistered(dir, admin, commonDir) };
@@ -79,7 +92,9 @@ function readGitEntry(dir) {
 function isRegistered(dir, admin, commonDir) {
   if (!samePath(path.dirname(realOrResolved(admin)), path.join(commonDir, 'worktrees'))) return false;
   const back = readSmallFile(path.join(admin, 'gitdir'));
-  return !!back && samePath(realOrResolved(path.resolve(admin, back)), realOrResolved(path.join(dir, '.git')));
+  if (!back) return false;
+  const target = path.resolve(admin, back);
+  return mayFollow(target, dir) && samePath(realOrResolved(target), realOrResolved(path.join(dir, '.git')));
 }
 
 /** The checkout containing dir: { top, commonDir, linked, registered? }, or null. */

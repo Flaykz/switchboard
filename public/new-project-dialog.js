@@ -266,7 +266,7 @@
       else detail = `in place · ${shortPath(folder.path)}`;
       row.innerHTML = `<span class="np-folder-icon${folder.mode === 'worktree' ? ' is-worktree' : ''}">${folder.mode === 'worktree' ? PICONS.branch(13) : PICONS.folder(13)}</span>` +
         `<span class="np-folder-name">${escapeHtml(pathBasename(folder.path))}</span>` +
-        `<span class="np-folder-path mono" title="${escapeHtml(folder.path)}">${escapeHtml(detail)}</span>`;
+        `<span class="np-folder-path mono" title="${escapeAttr(folder.path)}">${escapeHtml(detail)}</span>`;
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'np-x';
@@ -484,7 +484,7 @@
         }
       }
       const section = (label, list) => (list.length
-        ? `<div class="np-preview-sec"><span class="np-preview-label">${label}</span>${list.map(f => `<span class="np-preview-row mono" title="${escapeHtml(f.path)}">${PICONS.folder(11)}<span>${escapeHtml(shortPath(f.path))}</span></span>`).join('')}</div>`
+        ? `<div class="np-preview-sec"><span class="np-preview-label">${label}</span>${list.map(f => `<span class="np-preview-row mono" title="${escapeAttr(f.path)}">${PICONS.folder(11)}<span>${escapeHtml(shortPath(f.path))}</span></span>`).join('')}</div>`
         : '');
       previewEl.innerHTML = `
         <div class="np-preview-title">What you get</div>

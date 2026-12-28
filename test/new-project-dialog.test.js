@@ -87,7 +87,7 @@ async function openDialog(api = {}, options = twoRepos) {
   const context = vm.createContext({
     ...view, document, window, activeTab: 'sessions', projectsUi: {},
     PICONS: { plus: () => '', folder: () => '', branch: () => '' },
-    escapeHtml: (s) => String(s), pathBasename: (p) => p.split(/[\\/]/).filter(Boolean).pop(),
+    escapeHtml: (s) => String(s), escapeAttr: (s) => String(s), pathBasename: (p) => p.split(/[\\/]/).filter(Boolean).pop(),
     setProjectTab() {}, saveProjectsUi() {}, loadProjects: async () => {}, showProjectOverview() {},
     alert: (message) => calls.alerts.push(message),
   });

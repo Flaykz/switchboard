@@ -739,3 +739,36 @@ test('indexing files a session once its cache write is committed', async (t) => 
   // Matched without the lock, then checked again under it.
   assert.deepEqual(seen, [false, true]);
 });
+
+test('a .git file never makes the app touch a network path', { skip: process.platform !== 'win32' }, (t) => {
+  const { directoryMatch } = require('../project-membership');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sb-unc-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = path.join(root, 'base');
+  fs.mkdirSync(path.join(base, '.git'), { recursive: true });
+  const share = '\\\\sb-invalid-host\\share';
+  const checkout = (name, admin, files) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, '.git'), `gitdir: ${admin}\n`);
+    if (files) fs.mkdirSync(admin, { recursive: true });
+    for (const [file, text] of Object.entries(files || {})) fs.writeFileSync(path.join(admin, file), text);
+    return dir;
+  };
+  const dirs = [
+    checkout('gitdir', `${share}\\repo`),
+    checkout('slashes', '//sb-invalid-host/share/repo'),
+    checkout('common', path.join(root, 'admin'), { commondir: `${share}\\repo` }),
+    checkout('back', path.join(base, '.git', 'worktrees', 'back'), { commondir: '../..', gitdir: `${share}\\x\\.git` }),
+  ];
+  const touched = [];
+  for (const name of ['statSync', 'readFileSync', 'realpathSync']) {
+    const real = fs[name];
+    t.mock.method(fs, name, (p, ...rest) => {
+      if (String(p).includes('sb-invalid-host')) { touched.push(String(p)); throw new Error('network path'); }
+      return real(p, ...rest);
+    });
+  }
+  assert.deepEqual(dirs.map(d => directoryMatch(d, base)), [null, null, null, null]);
+  assert.deepEqual(touched, []);
+});
