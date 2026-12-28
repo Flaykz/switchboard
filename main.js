@@ -424,9 +424,8 @@ function guarded(fn) {
   };
 }
 ipcMain.handle('get-project-tree', guarded((showArchived) => {
-  // Mirrors get-projects: until the cache is populated there is nothing to
-  // file, and the renderer is told via projects-changed once there is.
-  if (!isCachePopulated() || !isSearchIndexPopulated()) return { projects: [] };
+  // No cache guard, unlike get-projects: projects live in their own tables, and
+  // on a fresh install the session cache stays empty until a first session.
   return projects.buildProjectTree(!!showArchived);
 }));
 ipcMain.handle('create-project', guarded((spec) => projects.createProject(spec || {})));
