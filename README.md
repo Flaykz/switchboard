@@ -28,7 +28,6 @@ Grab the release for your platform from the [fork's releases page](https://githu
 
 | Platform | Package |
 |---|---|
-| macOS | `.dmg` (Apple Silicon and Intel) |
 | Windows | `.exe` installer |
 | Linux | `.AppImage`, `.deb`, or `.pacman` (Arch/Manjaro) |
 
@@ -357,7 +356,7 @@ The macOS build uses custom entitlements in `build/entitlements.mac.plist` to al
 
 ### Releasing
 
-Releases are driven by git tags. The GitHub Actions workflow builds for all platforms and publishes to GitHub Releases:
+Releases are driven by git tags. The GitHub Actions workflow builds for Windows and Linux and publishes to GitHub Releases:
 
 ```bash
 git tag v1.1.0
