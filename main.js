@@ -1758,7 +1758,11 @@ ipcMain.on('terminal-resize', (_event, sessionId, cols, rows) => {
     // accumulating prompt redraws that pollute reattach replay
     if (session.isPlainTerminal) session._suppressBuffer = true;
 
-    session.pty.resize(cols, rows);
+    // On Windows the shell can be gone before its exit event arrives: node-pty then throws.
+    try { session.pty.resize(cols, rows); } catch {
+      session._suppressBuffer = false;
+      return;
+    }
 
     if (session.isPlainTerminal) {
       setTimeout(() => { session._suppressBuffer = false; }, 200);
