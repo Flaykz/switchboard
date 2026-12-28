@@ -81,7 +81,7 @@
             <div class="settings-description">Scan for <code>${escapeHtml(h.id)}</code> sessions, show them, and offer it when starting one</div>
           </div>
           <div class="settings-field-control">
-            <label class="settings-toggle"><input type="checkbox" class="sv-harness-toggle" data-harness="${escapeHtml(h.id)}" ${h.enabled ? 'checked' : ''}><span class="settings-toggle-slider"></span></label>
+            <label class="settings-toggle"><input type="checkbox" class="sv-harness-toggle" data-harness="${escapeAttr(h.id)}" ${h.enabled ? 'checked' : ''}><span class="settings-toggle-slider"></span></label>
           </div>
         </div>`).join('');
 
@@ -156,7 +156,7 @@
             <div class="settings-description">Custom name for worktree branches</div>
           </div>
           <div class="settings-field-control">
-            <input type="text" class="settings-input" id="sv-worktree-name" placeholder="auto" value="${escapeHtml(worktreeNameValue)}" ${fieldDisabled('worktreeName')} style="width:140px">
+            <input type="text" class="settings-input" id="sv-worktree-name" placeholder="auto" value="${escapeAttr(worktreeNameValue)}" ${fieldDisabled('worktreeName')} style="width:140px">
           </div>
         </div>
 
@@ -182,7 +182,7 @@
             <div class="settings-description">Extra directories to include in Claude sessions</div>
           </div>
           <div class="settings-field-control">
-            <input type="text" class="settings-input" id="sv-add-dirs" placeholder="/path/to/dir1, /path/to/dir2" value="${escapeHtml(addDirsValue)}" ${fieldDisabled('addDirs')}>
+            <input type="text" class="settings-input" id="sv-add-dirs" placeholder="/path/to/dir1, /path/to/dir2" value="${escapeAttr(addDirsValue)}" ${fieldDisabled('addDirs')}>
           </div>
         </div>
       </div>
@@ -211,7 +211,7 @@
               <span class="settings-label">Approval</span>
               ${useGlobalCheckbox('codexApproval')}
             </div>
-            <div class="settings-description">When codex stops to ask before running a command</div>
+            <div class="settings-description">When codex stops to ask before running a command. Default means On Request under Workspace Write (schedules excepted), and codex's own config otherwise.</div>
           </div>
           <div class="settings-field-control">
             <select class="settings-select" id="sv-codex-approval" ${fieldDisabled('codexApproval')}>
@@ -229,7 +229,7 @@
             <div class="settings-description">Passed as <code>--model</code>; blank uses codex's default</div>
           </div>
           <div class="settings-field-control">
-            <input type="text" class="settings-input" id="sv-codex-model" placeholder="default" value="${escapeHtml(codexModelValue)}" ${fieldDisabled('codexModel')} style="width:140px">
+            <input type="text" class="settings-input" id="sv-codex-model" placeholder="default" value="${escapeAttr(codexModelValue)}" ${fieldDisabled('codexModel')} style="width:140px">
           </div>
         </div>
       </div>
@@ -246,7 +246,7 @@
             <div class="settings-description">Prepended to the claude command (e.g. "aws-vault exec profile --")</div>
           </div>
           <div class="settings-field-control">
-            <input type="text" class="settings-input" id="sv-pre-launch" placeholder="e.g. aws-vault exec profile --" value="${escapeHtml(preLaunchValue)}" ${fieldDisabled('preLaunchCmd')}>
+            <input type="text" class="settings-input" id="sv-pre-launch" placeholder="e.g. aws-vault exec profile --" value="${escapeAttr(preLaunchValue)}" ${fieldDisabled('preLaunchCmd')}>
           </div>
         </div>
       </div>
@@ -277,7 +277,7 @@
             <select class="settings-select" id="sv-shell-profile">
               <option value="auto" ${shellProfileValue === 'auto' ? 'selected' : ''}>Auto (detect)</option>
               ${shellProfiles.map(p =>
-                `<option value="${escapeHtml(p.id)}" ${shellProfileValue === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+                `<option value="${escapeAttr(p.id)}" ${shellProfileValue === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
               ).join('')}
             </select>
           </div>
@@ -309,7 +309,7 @@
             <div class="settings-description">Where new projects are created. Existing projects stay where they are.</div>
           </div>
           <div class="settings-field-control">
-            <input type="text" class="settings-input" id="sv-projects-root" placeholder="~/Switchboard" value="${escapeHtml(projectsRootValue)}" spellcheck="false">
+            <input type="text" class="settings-input" id="sv-projects-root" placeholder="~/Switchboard" value="${escapeAttr(projectsRootValue)}" spellcheck="false">
           </div>
         </div>
 

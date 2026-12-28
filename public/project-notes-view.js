@@ -19,6 +19,16 @@
 
   const baseName = (p) => String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
 
+  /** Same folder, however spelled: a Windows path ignores case and bar direction. */
+  function samePlace(a, b) {
+    if (!a || !b) return !a && !b;
+    const norm = (p) => {
+      const slashed = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+      return /^([a-z]:|\/\/)/i.test(slashed) ? slashed.toLowerCase() : slashed;
+    };
+    return norm(a) === norm(b);
+  }
+
   /** The project folder ('' value), then the repositories attached in place. */
   function notesFolderOptions(folders) {
     const repos = folders.filter(f => f.mode === 'in-place' && f.git?.git === true);
@@ -32,14 +42,25 @@
     ];
   }
 
+  /** The warning about other projects already using the folder, or ''. */
+  function sharedNotesWarning(usedBy) {
+    if (!usedBy?.length) return '';
+    const names = usedBy.map(p => `"${p.name}"${p.status && p.status !== 'active' ? ` (${p.status})` : ''}`);
+    const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
+    return names.length > 1
+      ? `${list} already keep their plan and todos there. All these projects would share the same plan and todos.`
+      : `${list} already keeps its plan and todos there. The two projects would share the same plan and todos.`;
+  }
+
   /** What to say about a preview state ({ spec, loading, result }). */
   function notesPreviewModel({ spec, loading, result }) {
-    const empty = { status: '', error: '', notesDir: '', files: [] };
+    const empty = { status: '', error: '', warning: '', notesDir: '', files: [] };
     if (!spec) return empty;
     if (loading) return { ...empty, status: 'Checking the folder…' };
     if (!result?.ok) return { ...empty, error: result?.error || 'Could not check the folder.' };
     return {
       ...empty,
+      warning: sharedNotesWarning(result.usedBy),
       notesDir: result.notesDir || '',
       files: result.files.map(f => ({ name: f.name, state: f.state, label: STATE_LABELS[f.state] || f.state })),
     };
@@ -86,8 +107,11 @@
     return el;
   }
 
-  /** The files of a preview state, each with what happens to it. */
-  function renderNotesPreview(container, state) {
+  /**
+   * The files of a preview state, each with what happens to it.
+   * onKeepInProjectFolder, when given, is offered with the shared-folder warning.
+   */
+  function renderNotesPreview(container, state, { onKeepInProjectFolder } = {}) {
     const model = notesPreviewModel(state);
     const children = [];
     if (model.status) children.push(element('div', 'np-help', model.status));
@@ -97,6 +121,18 @@
       const row = element('div', `notes-preview-file is-${file.state}`);
       row.append(element('span', 'mono', file.name), element('span', 'notes-preview-state', file.label));
       children.push(row);
+    }
+    if (model.warning) {
+      const warning = element('div', 'notes-preview-warning');
+      warning.setAttribute('role', 'alert');
+      warning.append(element('div', '', model.warning));
+      if (onKeepInProjectFolder) {
+        const keep = element('button', 'np-link', 'Keep them in the project folder');
+        keep.type = 'button';
+        keep.onclick = onKeepInProjectFolder;
+        warning.append(keep);
+      }
+      children.push(warning);
     }
     container.replaceChildren(...children);
   }
@@ -136,7 +172,7 @@
   }
 
   const api = {
-    notesFolderOptions, notesPreviewModel, referenceOfferModel, createNotesPreview,
+    samePlace, notesFolderOptions, notesPreviewModel, referenceOfferModel, createNotesPreview,
     renderNotesPreview, renderReferenceOption, addReferenceAfterCreate,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

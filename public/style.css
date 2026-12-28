@@ -3131,6 +3131,38 @@ body { display: flex; flex-direction: column; }
   color: #e0a030;
 }
 
+/* Project header "new project from this folder" button */
+.project-create-btn {
+  background: transparent;
+  border: none;
+  color: #7a7a90;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  line-height: 0;
+  transition: all 0.15s;
+  opacity: 0.7;
+}
+
+.project-create-btn svg {
+  display: block;
+}
+
+.project-header:hover .project-create-btn {
+  opacity: 1;
+}
+
+.project-create-btn:hover {
+  background: rgba(120,130,255,0.1);
+  color: #8088ff;
+}
+
 /* Project header gear button */
 .project-settings-btn {
   background: transparent;
@@ -5244,6 +5276,10 @@ body { display: flex; flex-direction: column; }
 .ws-frow-icon.is-worktree { color: #5ec46a; }
 .ws-frow-name { flex: 0 0 auto; font-weight: 600; }
 .ws-frow-detail { flex: 1; min-width: 0; }
+/* Overview card: the tag stays whole, the name and the mode truncate. */
+.ws-frow[data-detail="mode"] .ws-frow-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-frow-mode { min-width: 0; }
+.ws-frow-tag { flex-shrink: 0; }
 .ws-frow .ws-ghost { opacity: 0; }
 .ws-frow:hover .ws-ghost { opacity: 1; }
 
@@ -6867,7 +6903,7 @@ body { display: flex; flex-direction: column; }
 .np-form, .np-preview { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.1) transparent; }
 .np-form > * { flex-shrink: 0; }
 .np-form .new-project-label { margin: 20px 0 6px; }
-.np-form > .new-project-label[for="np-name"] { margin-top: 6px; }
+.np-form h3 + .np-row-head .new-project-label { margin-top: 6px; }
 
 .np-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 
@@ -6888,6 +6924,9 @@ body { display: flex; flex-direction: column; }
 .np-help { font-size: 11.5px; color: #6a6a80; line-height: 1.4; margin-top: 8px; min-height: 16px; }
 
 .np-row-head { display: flex; align-items: baseline; justify-content: space-between; }
+
+.np-attach:not(:empty) { margin-top: 8px; }
+.np-attach .np-help { margin-top: 4px; }
 
 .np-link {
   display: inline-flex;
@@ -7181,7 +7220,7 @@ body { display: flex; flex-direction: column; }
 .np-ask-btn--wt { color: #a6abff; border-color: rgba(120,130,255,0.4); background: rgba(120,130,255,0.12); }
 .np-ask-btn--wt:hover { background: rgba(120,130,255,0.2); }
 .np-branch-line { font-size: 11.5px; color: #6a6a80; margin-top: 8px; line-height: 1.5; }
-.np-branch-line b { font-weight: 500; color: #b0b0c4; }
+.np-branch-line .np-branch-name { color: #b0b0c4; }
 .np-branch-line .np-link { font-size: 11.5px; }
 .np-ask-dialog .np-ask-opts { margin-top: 12px; }
 .np-ask-dialog .add-project-hint { margin-top: 6px; }
@@ -7375,6 +7414,7 @@ body { display: flex; flex-direction: column; }
 .notes-preview-file .mono { color: #c8c8dc; }
 .notes-preview-state { color: #7a7a90; text-align: right; }
 .notes-preview-error { color: #ff6b6b; font-size: 12px; margin-top: 6px; }
+.notes-preview-warning { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; color: #e0aa63; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .notes-reference:not(:empty) { margin-top: 10px; display: flex; flex-direction: column; align-items: flex-start; }
 .notes-reference .np-help { margin: 4px 0 8px; }
 .notes-reference .agent-preview-text { align-self: stretch; margin: 0 0 8px; max-height: 120px; }

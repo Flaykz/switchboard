@@ -147,7 +147,7 @@ The Sessions tab groups sessions by the folder they run in. The **Projects** tab
 
 ### The project folder and brief
 
-Every project gets a real folder under `~/Switchboard/` (change it under **Projects Folder** in Global Settings). Switchboard writes a starter brief into `CLAUDE.md` and `AGENTS.md` there. The brief tells the agent where the project's files go, and the agent creates them when it first needs them:
+Every project gets a real folder of its own, the **project folder**, under `~/Switchboard/<name>` (change the parent under **Projects Folder** in Global Settings). It is where Switchboard keeps the project's instructions and memory, apart from the code. Switchboard writes a starter brief into `CLAUDE.md` and `AGENTS.md` there. The brief tells the agent where the project's files go, and the agent creates them when it first needs them:
 
 | File | Purpose |
 |---|---|
@@ -156,20 +156,20 @@ Every project gets a real folder under `~/Switchboard/` (change it under **Proje
 | `todos.md` | Follow-ups and ideas |
 | `memory.md` | Anything worth remembering across sessions |
 
-The plan, its tracker and the todos can live [in an attached repository](#keeping-the-plan-and-todos-in-a-repository) instead.
+The plan, its tracker and the todos can live [in an attached repository](#keeping-the-plan-and-todos-in-a-repository) instead, and do by default when the [working directory](#where-sessions-start) is a repository used as it is.
 
 None of these is read at the start of a session, only when the plan or the todos come up. The brief also lists the attached folders and tells the agent to read each folder's own instructions before changing files there. Attaching or detaching a folder updates that list. The rest of the brief is yours to edit.
 
 ### Keeping the plan and todos in a repository
 
-By default, a project's notes stay in its project folder, on your machine only. Under **Plan and todos**, you can instead pick a git repository attached to the project **As it is** (not on a worktree):
+A new project keeps them in `docs/switchboard/` of its working directory when that is a git repository used **As it is**, and otherwise in its project folder, on your machine only. Under **Plan and todos**, you can pick either the project folder or any git repository attached to the project **As it is** (not on a worktree):
 
 | Where | Files |
 |---|---|
 | The repository, in `docs/switchboard/` | `plan.md`, `plan-tracker.md`, `todos.md`, and `instructions.md`, the rules an agent follows to maintain them |
 | The project folder, as before | `CLAUDE.md`, `AGENTS.md`, `memory.md` |
 
-Choose in the **New project** dialog, or later with **Change…** in the project's Settings. Notes already in `docs/switchboard/` are reused, not overwritten. Changing the folder copies and moves nothing: the project only points elsewhere, and asks you to confirm **Start empty** if there is no plan or todos there. An existing `instructions.md` is only replaced when you ask, from **Agent instructions** in Settings.
+Choose in the **New project** dialog, or later with **Change…** in the project's Settings. Notes already in `docs/switchboard/` are reused, not overwritten, and you are warned when another project already keeps its plan and todos there: they would share them. Changing the folder copies and moves nothing: the project only points elsewhere, and asks you to confirm **Start empty** if there is no plan or todos there. An existing `instructions.md` is only replaced when you ask, from **Agent instructions** in Settings.
 
 Sessions started by Switchboard use the attached repository's notes by absolute path, even from a worktree. An agent started outside Switchboard from a clone does not find `instructions.md` by itself, so you can tick **Add a reference for agents** at creation, or use **Add reference…** in Settings. After a preview, this appends one line (in French) to the repository's `CLAUDE.md` or `AGENTS.md`, or both, creating them if neither exists:
 
@@ -183,16 +183,31 @@ Switchboard never commits or pushes these files: review and commit them yourself
 
 ### Where sessions start
 
-Sessions start in the project folder by default. A project or a track can choose an attached folder instead. Wherever a project session starts, Switchboard passes the project folder and every attached folder to the CLI as extra directories, so the agent can read and edit all of them.
+A project's **working directory** is where its work happens: one of its attached folders, typically the repository. New sessions start there. A track can choose its own folder instead (**Start in**). The working directory is optional: without one, sessions start in the project folder.
+
+Change it under **Working directory** in the project's Settings. The change applies to new sessions only: earlier ones resume where they were launched. The folder holding it cannot be detached until you choose another working directory, or the project folder.
+
+A session launched outside Switchboard, or from the Sessions tab, joins the project when it runs in the working directory, one of its subfolders, or a linked git worktree of that repository. This is limited on purpose:
+
+- Only sessions created after the working directory was chosen. A project from an earlier version is unchanged until you change its working directory.
+- Never when several active projects match the same folder, a project from an earlier version included.
+- A project marked as done takes none. Reopening it files the sessions launched in the meantime.
+- Filing a session in a project by hand takes precedence, and a session you removed from a project does not come back.
+
+Wherever a project session starts, Switchboard passes the project folder and every attached folder to the CLI as extra directories, so the agent can read and edit all of them. The exception is a session working in a git worktree (including one started with Claude's worktree option): the other checkouts of that repository are left out, so the agent does not edit the wrong one. It still gets the notes folder kept in one of them. Directories you list yourself under Additional Directories are always passed.
 
 The two CLIs handle this differently:
 
 - **Claude** loads the `CLAUDE.md` from each of those directories.
-- **Codex** only reads `AGENTS.md` from the folder it starts in, so a Codex session that starts in an attached folder does not see the project brief. Codex also refuses extra directories unless its sandbox is `workspace-write` or `danger-full-access`, so Switchboard's global default for Codex is `workspace-write`. Choose "Default" in Settings to hand the choice back to Codex's own config. Under `read-only` the extra directories are left off, since read-only can read every path anyway. `codex resume` and `codex fork` refuse them too ([openai/codex#69148](https://github.com/openai/codex/issues/69148)), so under `workspace-write` a forked session cannot write to the attached folders and a resumed one keeps those it was created with. On Windows, `workspace-write` also needs a Codex sandbox configured (`sandbox = "elevated"` or `"unelevated"` under `[windows]` in Codex's `config.toml`); without one Codex runs read-only, and Switchboard leaves the extra directories off.
+- **Codex** only reads `AGENTS.md` from the folder it starts in, so a Codex session that starts in the working directory or another attached folder does not see the project brief or the other instructions kept in the project folder. Codex also refuses extra directories unless its sandbox is `workspace-write` or `danger-full-access`, so Switchboard's global default for Codex is `workspace-write`. Choose "Default" in Settings to hand the choice back to Codex's own config. Under `read-only` the extra directories are left off, since read-only can read every path anyway. `codex resume` and `codex fork` refuse them too ([openai/codex#69148](https://github.com/openai/codex/issues/69148)), so under `workspace-write` a forked session cannot write to the attached folders and a resumed one keeps those it was created with. On Windows, `workspace-write` also needs a Codex sandbox configured (`sandbox = "elevated"` or `"unelevated"` under `[windows]` in Codex's `config.toml`); without one Codex runs read-only, and Switchboard leaves the extra directories off.
+- **Codex commits** need your approval under `workspace-write`, because that sandbox keeps `.git` read-only, even when it is declared as a writable root. So when Approval is left on Default, Switchboard passes `--ask-for-approval on-request` to new, resumed and forked sessions; with `never` in Codex's config, no commit would get through. An Approval you choose wins. Scheduled runs are left to Codex's config, as nobody is there to approve. To hand approvals back to Codex's config, set Sandbox to Default.
+- **Codex forks**: with codex-cli 0.179.0, `codex fork` failed under `workspace-write` ("The server did not confirm the requested fork permissions or directories"), even with no project or extra directory. It worked under `read-only`. The cause is not established.
+
+**Claude folder trust.** On launch, resume and fork, Claude asks whether to trust each extra directory it does not know yet, the project folder included, and the answer only lasts for that session. According to Claude's own message, starting `claude` once in a folder and accepting it covers everything inside for good: doing so in `~/Switchboard` covers the project folders. Switchboard does not change these trust settings.
 
 ### Overview and working mode
 
-The Projects tab lists projects only. Selecting one opens its **Overview**: the plan's progress, open todos, the newest files in the project folder, attached folders, files you've dropped in, and one card per track with its latest sessions. A file opens in the **Files** tab, which browses the whole project folder in the same viewer. Notes kept in a repository are listed above the tree.
+The Projects tab lists projects only. Selecting one opens its **Overview**: the plan's progress, open todos, the newest files in the project folder, attached folders (the working directory marked), files you've dropped in, and one card per track with its latest sessions. A file opens in the **Files** tab, which browses the whole project folder in the same viewer. Notes kept in a repository are listed above the tree.
 
 Opening a session from there switches to working mode: a slim project strip on top, a session list beside the terminal, and the plan and todo counts at the foot of the list.
 
@@ -203,15 +218,16 @@ Opening a session from there switches to working mode: a slim project strip on t
 - **Ordering** — Projects and sessions are ordered by their last event: a new session started, a turn finished, or the CLI asked for something. Opening or resuming a session does not move it, so the list holds still under a click. A session that is still working does not move while its transcript grows, so two working sessions hold their places instead of leapfrogging.
 - **Archived** — Archived sessions sit in a closed "Archived" line at the foot of the list and under each track card. One click opens them, dimmed, in place.
 
-The project's **Settings** tab is a list of rows: the name, where the plan and todos are kept, the start folder, folders, the worktree branch, and the tracks. Changes save as you make them. Folder rows show the branch each folder is on, read from git when the page opens, and "modified" when there are uncommitted changes.
+The project's **Settings** tab is a list of rows: the name, the project folder, where the plan and todos are kept, the working directory, the additional folders, the worktree branch, and the tracks. Changes save as you make them. The working directory and folder rows show the branch each folder is on, read from git when the page opens, and "modified" when there are uncommitted changes.
 
 ### Creating and organizing projects
 
 ![Project View new session menu](build/project-view-new-session-menu.png)
 
-- **New project** — Name it, pick a template, and attach the folders it works in. The dialog shows what Create will make: the project folder and its files, each worktree on its branch, and the tracks the template adds. Sessions started from the overview are filed under the project and still show under their folder in the Sessions tab.
-- **Tracks** — Optional lines of work inside a project, each with its own sessions, start folder, and CLI. A track card's "Resume latest" reopens its most recent session. "New" starts one there.
-- **Move to project** — Any session row has a move action. Nothing is filed until you launch it from a project or move it there.
+- **New project** — Start with the working directory: it proposes the project's name. Add any other folder the sessions need under **Additional folders**. A git repository is used **As it is** or on a **New worktree**; a worktree chosen as the working directory makes that new checkout the working directory. The dialog shows what Create will make: the project folder and its files, and each worktree on its branch. Sessions started from the overview are filed under the project and still show under their folder in the Sessions tab.
+- **New project from this folder…** — A button on a folder's header in the Sessions tab opens the same dialog with that folder as the working directory, and its existing sessions ticked to be attached. Untick to leave them.
+- **Tracks** — Optional lines of work inside a project, each with its own sessions, **Start in** folder, and CLI. A track card's "Resume latest" reopens its most recent session. "New" starts one there.
+- **Move to project** — Any session row has a move action. A session is filed under a project when you launch it from there or move it there, or [from the folder it runs in](#where-sessions-start).
 - **Mark as done** — Done projects drop to the bottom, collapsed. Removing a project only forgets it. The folder and the sessions stay on disk.
 - **Snooze** — Right-click a project and choose **Snooze**: in 1 hour, in 3 hours, this evening, tomorrow, next week, or a time you pick. It moves to a collapsed **Snoozed** section below Active, and its sessions keep running. It comes back at that time, or sooner if a session needs your input, marked with a violet dot until you open it. **Wake now** brings it back early. A project waiting on your input can't be snoozed.
 

@@ -653,6 +653,8 @@ async function removeWorktree(projectId, worktreePath, opts = {}) {
   if (worktree.locked && !opts.unlock) {
     return { error: `The worktree is locked${worktree.lockReason ? `: ${worktree.lockReason}` : ''}`, locked: true };
   }
+  const workdirError = projects.workdirDetachError(projectId, worktree.path, { removesCheckout: true });
+  if (workdirError) return { error: workdirError, code: 'WORKDIR' };
   const exists = isDirectory(worktree.path);
   if (exists && !opts.force) {
     const status = await git.status(worktree.path).catch(() => null);
@@ -666,6 +668,8 @@ async function removeWorktree(projectId, worktreePath, opts = {}) {
     }
   }
   if (worktree.locked) await git.worktreeUnlock(mainPath, worktree.path);
+  // Sessions of this worktree are recorded while git still knows it.
+  projects.recordWorkdirSessions();
   try {
     // Only this worktree: a prune would also drop the records of others whose
     // folder is missing for now (moved by hand, on a drive not mounted).
@@ -796,6 +800,7 @@ async function moveWorktree(projectId, worktreePath, newPath) {
   if (fs.existsSync(target)) return { error: `${target} already exists` };
   try {
     fs.mkdirSync(path.dirname(target), { recursive: true });
+    projects.recordWorkdirSessions();
     await git.worktreeMove(mainPath, worktree.path, target);
   } catch (err) {
     return { error: err.message };
@@ -854,14 +859,22 @@ async function prunePreview(projectId, repoPath) {
 async function pruneWorktrees(projectId, repoPath, { detachStale = false } = {}) {
   const preview = await prunePreview(projectId, repoPath);
   const context = await requireProjectRepository(projectId, repoPath);
+  projects.recordWorkdirSessions();
+  // Refused before anything is dropped, so a refusal leaves the list as shown.
+  const refusal = detachStale && projects.detachRefusal(projectId, preview.staleFolders.map(f => f.path));
+  if (refusal) return { ...refusal, pruned: 0, detached: 0 };
   const pruned = await git.worktreePrune(context.mainPath);
   let detached = 0;
+  let refused = null;
   if (detachStale) {
     for (const folder of preview.staleFolders) {
       const result = await projects.detachFolder(projectId, folder.path);
       if (!result.error) detached += 1;
+      else refused ||= result;
     }
   }
+  // The other folders are still detached; the caller learns why one was not.
+  if (refused) return { error: refused.error, code: refused.code, pruned: pruned.length, detached };
   return { ok: true, pruned: pruned.length, detached };
 }
 

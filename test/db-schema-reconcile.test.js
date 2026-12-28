@@ -341,6 +341,36 @@ test('deleting tracks retains their names and optionally archives only their ses
   }
 });
 
+test('a removal from a project survives copy and move, and a batch leaves filed sessions alone', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-db-workdir-'));
+  try {
+    const r = runInElectronNode(`
+      const assert = require('node:assert/strict');
+      const db = require('./db');
+      db.insertProject({ id: 'p1', name: 'P', slug: 'p', root: '/p', created: 'x', modified: 'x' });
+      db.updateProject('p1', { defaultCwd: '/w', workdirSince: '2026-09-01T00:00:00Z' });
+      assert.equal(db.getProject('p1').workdirSince, '2026-09-01T00:00:00Z');
+      db.setSessionAssignment('out', null, null, { exclude: true });
+      assert.equal(db.getMeta('out').projectExcluded, 1);
+      assert.equal(db.copySessionAssignment('out', 'fork'), true);
+      assert.equal(db.getMeta('fork').projectExcluded, 1);
+      assert.equal(db.moveSessionAssignment('fork', 'real'), true);
+      assert.equal(db.getMeta('real').projectExcluded, 1);
+      assert.equal(db.getMeta('fork').projectExcluded, 0);
+      db.setSessionAssignment('taken', 'p2', 't');
+      assert.equal(db.assignFreeSessions('p1', ['out'], { keepExcluded: true }), 0);
+      assert.equal(db.assignFreeSessions('p1', ['out', 'free', 'taken']), 2);
+      assert.equal(db.getMeta('out').projectExcluded, 0);
+      assert.equal(db.getMeta('taken').trackId, 't');
+      assert.equal(db.assignFreeSessions('gone', ['other']), 0);
+      db.deleteProject('p1');
+      assert.equal(db.getMeta('free').projectExcluded, 0, 'deleting a project is not a removal');
+      db.closeDb();
+    `, dir);
+    assert.equal(r.status, 0, r.stderr);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 // The project tables and the two session_meta columns are added by inspecting
 // the schema, not by db_version, so a database from before projects existed
 // gets them without losing its names, stars or archive flags.

@@ -574,6 +574,17 @@ function canAddDirs({ isNew, options }, { platform, readConfig }) {
   }
 }
 
+/**
+ * The approval policy to pass. workspace-write keeps .git read-only, so a
+ * commit only goes through once approved: with none chosen, ask on request
+ * rather than inherit a config.toml that may say "never". A scheduled run has
+ * nobody to approve, so it keeps codex's own setting.
+ */
+function approvalFor({ codexSandbox, codexApproval, scheduleId }) {
+  if (codexApproval || scheduleId || codexSandbox !== 'workspace-write') return codexApproval;
+  return 'on-request';
+}
+
 const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const APPROVAL_POLICIES = new Set(['on-request', 'never']);
 // Reasoning efforts across codex's model catalog. Codex has no --effort flag:
@@ -656,8 +667,9 @@ function buildLaunchArgs({ sessionId, isNew, options },
       if (SANDBOX_MODES.has(options.codexSandbox)) {
         args.push('--sandbox', options.codexSandbox);
       }
-      if (APPROVAL_POLICIES.has(options.codexApproval)) {
-        args.push('--ask-for-approval', options.codexApproval);
+      const approval = approvalFor(options);
+      if (APPROVAL_POLICIES.has(approval)) {
+        args.push('--ask-for-approval', approval);
       }
     }
     if (options.codexModel) {

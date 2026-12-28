@@ -292,6 +292,9 @@ db.exec(`
   if (!cols.has('projectId')) db.exec('ALTER TABLE session_meta ADD COLUMN projectId TEXT');
   if (!cols.has('trackId')) db.exec('ALTER TABLE session_meta ADD COLUMN trackId TEXT');
   if (!cols.has('formerTrackName')) db.exec('ALTER TABLE session_meta ADD COLUMN formerTrackName TEXT');
+  // Set when the user removes a session from its project: the cwd rules must
+  // not file it again.
+  if (!cols.has('projectExcluded')) db.exec('ALTER TABLE session_meta ADD COLUMN projectExcluded INTEGER');
   // Which schedule started the session, and when it fired. Read by the
   // session row's clock chip; nothing else depends on it.
   if (!cols.has('scheduleId')) db.exec('ALTER TABLE session_meta ADD COLUMN scheduleId TEXT');
@@ -311,6 +314,9 @@ db.exec(`
   // The folder holding the plan, tracker and todos, as an absolute path inside
   // an attached repository. Null: the project folder.
   if (!cols.has('notesDir')) db.exec('ALTER TABLE projects ADD COLUMN notesDir TEXT');
+  // When the working directory (defaultCwd) was chosen. Sessions created in it
+  // from then on join the project. Null: none do.
+  if (!cols.has('workdirSince')) db.exec('ALTER TABLE projects ADD COLUMN workdirSince TEXT');
 }
 // Which session started or finished a plan phase or a todo. Items are matched
 // by their text, not their line, so editing the file above an item does not
@@ -488,8 +494,9 @@ const stmts = {
   // Session ↔ project assignment lives on session_meta so it survives cache
   // rebuilds. name/starred/archived are left untouched by these statements.
   assignmentSet: db.prepare(`
-    INSERT INTO session_meta (sessionId, projectId, trackId) VALUES (?, ?, ?)
-    ON CONFLICT(sessionId) DO UPDATE SET projectId = excluded.projectId, trackId = excluded.trackId
+    INSERT INTO session_meta (sessionId, projectId, trackId, projectExcluded) VALUES (?, ?, ?, ?)
+    ON CONFLICT(sessionId) DO UPDATE SET projectId = excluded.projectId, trackId = excluded.trackId,
+      projectExcluded = excluded.projectExcluded
   `),
   assignmentClearProject: db.prepare('UPDATE session_meta SET projectId = NULL, trackId = NULL WHERE projectId = ?'),
   assignmentClearTrack: db.prepare('UPDATE session_meta SET trackId = NULL WHERE trackId = ?'),
@@ -684,7 +691,7 @@ function deleteSetting(key) {
 
 // --- Project functions ---
 
-const PROJECT_PATCH_KEYS = ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir'];
+const PROJECT_PATCH_KEYS = ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir', 'workdirSince'];
 const TRACK_PATCH_KEYS = ['name', 'cwd', 'cli', 'status', 'sortOrder'];
 const SCHEDULE_PATCH_KEYS = ['name', 'trackId', 'cwd', 'prompt', 'every', 'atHour', 'atMinute', 'weekday', 'cron', 'cli', 'enabled', 'catchUp', 'lastRunAt', 'lastSessionId', 'sessionConfig'];
 
@@ -903,24 +910,51 @@ function rekeyScheduleSession(fromId, toId) {
   rekeyScheduleSessionTx(fromId, toId);
 }
 
-function setSessionAssignment(sessionId, projectId, trackId) {
-  stmts.assignmentSet.run(sessionId, projectId || null, trackId || null);
+// exclude: the user removed the session, so the cwd rules must leave it alone.
+function setSessionAssignment(sessionId, projectId, trackId, { exclude = false } = {}) {
+  stmts.assignmentSet.run(sessionId, projectId || null, trackId || null, !projectId && exclude ? 1 : 0);
 }
 
-// A fork inherits its parent's project and track.
-function copySessionAssignment(fromId, toId) {
+// A fork inherits its parent's project and track, or its removal from one.
+const copyAssignmentTx = db.transaction((fromId, toId) => {
   const row = stmts.get.get(fromId);
-  if (!row || (!row.projectId && !row.trackId)) return false;
-  stmts.assignmentSet.run(toId, row.projectId || null, row.trackId || null);
+  if (!row || (!row.projectId && !row.trackId && !row.projectExcluded)) return false;
+  stmts.assignmentSet.run(toId, row.projectId || null, row.trackId || null, row.projectExcluded ? 1 : 0);
   return true;
+});
+
+function copySessionAssignment(fromId, toId) {
+  return copyAssignmentTx.immediate(fromId, toId);
 }
 
 // A Codex session runs under a temporary id until its transcript appears; the
 // assignment recorded at launch has to follow it to the real id.
-function moveSessionAssignment(fromId, toId) {
-  const copied = copySessionAssignment(fromId, toId);
-  if (copied) stmts.assignmentSet.run(fromId, null, null);
+const moveAssignmentTx = db.transaction((fromId, toId) => {
+  const copied = copyAssignmentTx(fromId, toId);
+  if (copied) stmts.assignmentSet.run(fromId, null, null, 0);
   return copied;
+});
+
+function moveSessionAssignment(fromId, toId) {
+  return moveAssignmentTx.immediate(fromId, toId);
+}
+
+// Files a batch of sessions into a project. One already filed somewhere is left
+// alone, and with keepExcluded so is one the user removed. Returns the number filed.
+const assignFreeTx = db.transaction((projectId, sessionIds, keepExcluded) => {
+  if (!stmts.projectGet.get(projectId)) return 0;
+  let assigned = 0;
+  for (const sessionId of sessionIds) {
+    const row = stmts.get.get(sessionId);
+    if (row?.projectId || (keepExcluded && row?.projectExcluded)) continue;
+    stmts.assignmentSet.run(sessionId, projectId, null, 0);
+    assigned++;
+  }
+  return assigned;
+});
+
+function assignFreeSessions(projectId, sessionIds, { keepExcluded = false } = {}) {
+  return assignFreeTx.immediate(projectId, sessionIds, keepExcluded);
 }
 
 function closeDb() {
@@ -948,7 +982,7 @@ module.exports = {
   listSchedules, listSchedulesByProject, getSchedule, insertSchedule, updateSchedule, deleteSchedule,
   getImportedScheduleFiles, importLegacySchedule,
   recordScheduleRun, rekeyScheduleSession,
-  setSessionAssignment, copySessionAssignment, moveSessionAssignment,
+  setSessionAssignment, copySessionAssignment, moveSessionAssignment, assignFreeSessions,
   insertPlanLink, listPlanLinks, rekeyPlanLinks,
   closeDb,
   withImmediateTransaction,

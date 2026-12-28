@@ -54,7 +54,7 @@ function makeFakeDb({ global = {} } = {}) {
     updateProject: (id, patch) => {
       const row = rows.projects.find(r => r.id === id);
       if (!row) return 0;
-      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir']) {
+      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir', 'workdirSince']) {
         if (key in patch) row[key] = key === 'sharedBranch' ? (patch[key] ? 1 : 0) : patch[key];
       }
       return 1;
@@ -90,6 +90,8 @@ function makeFakeDb({ global = {} } = {}) {
     },
     setSessionAssignment: (sessionId, projectId, trackId) => { rows.meta.set(sessionId, { projectId, trackId }); },
     insertPlanLink: (row) => { rows.links = rows.links || []; rows.links.push({ ...row }); },
+    getAllCached: () => [],
+    getAllMeta: () => new Map(),
     listPlanLinks: (projectId) => (rows.links || []).filter(l => l.projectId === projectId),
   };
   return db;
@@ -505,7 +507,7 @@ My trailing notes.
   } finally { t.cleanup(); }
 });
 
-test('defaultCwd is validated, and detaching a folder resets cwds that pointed into it', async () => {
+test('defaultCwd is validated, and detaching a folder is refused for it and resets track cwds', async () => {
   const t = setup();
   try {
     const repo = tmpDir('switchboard-repo-');
@@ -517,8 +519,9 @@ test('defaultCwd is validated, and detaching a folder resets cwds that pointed i
       assert.equal(projects.updateProject(project.id, { defaultCwd: '' }).project.defaultCwd, null);
       projects.updateProject(project.id, { defaultCwd: path.resolve(repo) });
       const { track } = projects.createTrack(project.id, { name: 'Build', cwd: path.resolve(repo) });
+      assert.equal((await projects.detachFolder(project.id, path.resolve(repo))).code, 'WORKDIR');
+      projects.updateProject(project.id, { defaultCwd: null });
       const after = (await projects.detachFolder(project.id, path.resolve(repo))).project;
-      assert.equal(after.defaultCwd, null, 'project default falls back to the project folder');
       assert.equal(after.tracks.find(x => x.id === track.id).cwd, null, 'track falls back too');
     } finally { rm(repo); }
   } finally { t.cleanup(); }
@@ -1943,6 +1946,8 @@ Project folder: ${project.root}
 ## Attached folders
 These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The project folder holds shared plans, notes, drafts, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.
 - ${path.resolve(folder)}
+
+If this session started in a git worktree of a directory named above, work in that worktree instead; only the notes are read and written at the paths given here.
 <!-- /switchboard:managed -->
 `;
     assert.equal(fs.readFileSync(file('CLAUDE.md'), 'utf8'), expected);
@@ -2340,4 +2345,93 @@ test('notesFolderPreview lists what is kept, created and left for later, without
     assert.deepEqual(root.files.map(f => [f.name, f.state]), [['plan.md', 'later'], ['plan-tracker.md', 'later'], ['todos.md', 'kept']]);
     assert.equal((await projects.notesFolderPreview({ folder: path.join(fresh, 'nope') })).ok, false);
   } finally { rm(target.repo); rm(fresh); t.cleanup(); }
+});
+
+test('notesFolderPreview names the other projects keeping their notes in the folder', noGit, async () => {
+  const t = setup();
+  const target = repoWithNotes();
+  const links = tmpDir('switchboard-links-');
+  try {
+    const make = async (name) => (await projects.createProject({ name, folders: [{ path: target.repo }], notesFolder: target.repo })).project;
+    const first = await make('First');
+    const second = await make('Second');
+    projects.updateProject(second.id, { status: 'done' });
+    await projects.createProject({ name: 'Elsewhere' });
+    const names = async (spec) => (await projects.notesFolderPreview(spec)).usedBy.map(p => [p.name, p.status]);
+
+    assert.deepEqual(await names({ folder: target.repo }), [['First', 'active'], ['Second', 'done']]);
+    assert.deepEqual(await names({ folder: target.repo, projectId: first.id }), [['Second', 'done']]);
+    assert.deepEqual(await names({ folder: null, projectId: first.id }), [], 'the project folder is its own');
+    const link = path.join(links, 'link');
+    fs.symlinkSync(target.repo, link, 'junction');
+    assert.equal((await names({ folder: link })).length, 2, 'same real folder');
+    // Neither docs/switchboard being gone nor a repository that moved breaks it.
+    rm(target.dir);
+    assert.equal((await names({ folder: target.repo })).length, 2);
+    t.db.updateProject(second.id, { notesDir: path.join(links, 'gone', 'docs', 'switchboard') });
+    assert.deepEqual(await names({ folder: target.repo }), [['First', 'active']]);
+  } finally { rm(links); rm(target.repo); t.cleanup(); }
+});
+
+test('a session in a worktree is not given the other checkouts of its repository', { skip: !haveGit && 'git not installed' }, async () => {
+  const t = setup();
+  const made = [];
+  const keep = (p) => { made.push(p); return p; };
+  try {
+    const repo = fs.realpathSync(keep(makeRepo()));
+    const other = fs.realpathSync(keep(makeRepo('switchboard-repo-other-')));
+    const module_ = keep(makeRepo('switchboard-repo-module-'));
+    const plain = fs.realpathSync(keep(tmpDir('switchboard-plain-')));
+    const trees = fs.realpathSync(keep(tmpDir('switchboard-trees-')));
+    const sub = path.join(repo, 'libs', 'sub');
+    gitIn(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', module_, 'libs/sub');
+    fs.mkdirSync(path.join(repo, 'packages', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'packages', 'a', 'f.txt'), 'a');
+    gitIn(repo, 'add', '.');
+    gitIn(repo, 'commit', '-q', '-m', 'content');
+    const inner = path.join(repo, '.claude', 'worktrees', 'inner');
+    const sibling = path.join(trees, 'sibling');
+    const attached = path.join(trees, 'attached');
+    for (const [dir, branch] of [[inner, 'inner'], [sibling, 'sibling'], [attached, 'attached']]) {
+      gitIn(repo, 'worktree', 'add', '-q', '-b', branch, dir);
+    }
+    const notes = path.join(repo, 'docs', 'switchboard');
+    const pkg = path.join(repo, 'packages', 'a');
+
+    const { project } = await projects.createProject({ name: 'Trees' });
+    const R = project.root;
+    const folders = [repo, pkg, attached, sub, other, plain];
+    folders.forEach((p, i) => t.db.upsertProjectFolder({ projectId: project.id, path: p, sortOrder: i }));
+    const dirs = (cwd, opts) => projects.launchContext(project.id, cwd, opts).addDirs;
+    const kept = [R, sub, other, plain];
+
+    assert.deepEqual(dirs(inner), kept, 'worktree inside the main checkout');
+    assert.deepEqual(dirs(sibling), kept, 'sibling of an attached worktree');
+    assert.deepEqual(dirs(path.join(inner, 'packages')), kept, 'from inside the worktree');
+    assert.deepEqual(dirs(attached), kept, 'in the attached worktree itself');
+    assert.deepEqual(dirs(repo), [R, attached, other, plain], 'main checkout: unchanged');
+    assert.deepEqual(dirs(plain), [R, repo, pkg, attached, sub, other], 'outside any worktree: unchanged');
+    assert.deepEqual(dirs(sub), [R, repo, pkg, attached, other, plain], 'a submodule is another repository');
+
+    // The notes stay reachable, once they exist.
+    t.db.updateProject(project.id, { notesDir: notes });
+    assert.deepEqual(dirs(inner), kept, 'no notes folder on disk yet');
+    fs.mkdirSync(notes, { recursive: true });
+    assert.deepEqual(dirs(inner), [...kept, notes]);
+    assert.deepEqual(dirs(repo), [R, attached, other, plain]);
+
+    // About to be started with --worktree: the cwd's own checkout is left too.
+    const fresh = { newWorktree: true };
+    assert.deepEqual(dirs(repo, fresh), [R, other, plain, notes], 'notes under the cwd are still added');
+    assert.deepEqual(dirs(pkg, fresh), [...kept, notes]);
+    assert.deepEqual(dirs(plain, fresh), [R, repo, pkg, attached, sub, other], 'cwd outside git: unchanged');
+
+    const brief = fs.readFileSync(path.join(R, 'CLAUDE.md'), 'utf8');
+    await projects.syncAllProjectBriefs();
+    assert.match(fs.readFileSync(path.join(R, 'CLAUDE.md'), 'utf8'), /in a git worktree of a directory named above, work in that worktree/);
+    assert.doesNotMatch(brief, /git worktree of a directory/, 'nothing to say without folders');
+  } finally {
+    t.cleanup();
+    for (const p of made.reverse()) rm(p);
+  }
 });

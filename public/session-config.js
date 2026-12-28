@@ -16,7 +16,7 @@
     { value: 'danger-full-access', label: 'Full Access', desc: 'No sandbox at all' },
   ];
   const CODEX_APPROVAL_POLICIES = [
-    { value: '', label: 'Default', desc: "Use codex's own config" },
+    { value: '', label: 'Default', desc: "On Request under Workspace Write (schedules excepted), else codex's own config" },
     { value: 'on-request', label: 'On Request', desc: 'Codex decides when to ask' },
     { value: 'never', label: 'Never', desc: 'Never ask; failures go back to the model' },
   ];
@@ -45,7 +45,7 @@
     ],
     codex: [
       { key: 'codexSandbox', label: 'Sandbox', type: 'select', default: '', choices: CODEX_SANDBOX_MODES, description: 'What Codex is allowed to touch' },
-      { key: 'codexApproval', label: 'Approval', type: 'select', default: '', choices: CODEX_APPROVAL_POLICIES, description: 'When Codex asks before running a command' },
+      { key: 'codexApproval', label: 'Approval', type: 'select', default: '', choices: CODEX_APPROVAL_POLICIES, description: 'When Codex asks before running a command. Default is On Request under Workspace Write, except for schedules' },
       { key: 'codexModel', label: 'Model', type: 'text', default: '', more: true, placeholder: 'default', catalog: 'codex', description: "Blank uses Codex's default" },
       { key: 'codexEffort', label: 'Reasoning Effort', type: 'select', default: '', more: true, choices: CODEX_EFFORTS, modelField: 'codexModel', description: "Default uses Codex's own setting" },
       { key: 'dangerouslySkipPermissions', label: 'Bypass Approvals and Sandbox', type: 'boolean', default: false, description: 'Disables permission prompts and sandbox restrictions' },

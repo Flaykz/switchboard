@@ -9,16 +9,7 @@
   const notesView = typeof module !== 'undefined' && module.exports
     ? require('./project-notes-view')
     : root;
-  const { notesFolderOptions, createNotesPreview, renderNotesPreview } = notesView;
-
-  const samePlace = (a, b) => {
-    if (!a || !b) return !a && !b;
-    const norm = (p) => {
-      const slashed = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
-      return /^([a-z]:|\/\/)/i.test(slashed) ? slashed.toLowerCase() : slashed;
-    };
-    return norm(a) === norm(b);
-  };
+  const { samePlace, notesFolderOptions, createNotesPreview, renderNotesPreview } = notesView;
 
   /**
    * What the dialog says and allows.

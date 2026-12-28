@@ -124,7 +124,7 @@
     },
     "pacman": {
       "packageName": "switchboard-doctly",
-      "artifactName": "switchboard-doctly-${version}.${ext}",
+      "artifactName": "switchboard-doctly-${version}-${arch}.${ext}",
       "depends": [
         "gtk3",
         "nss",
@@ -156,6 +156,7 @@
       ]
     },
     "nsis": {
+      "artifactName": "${productName}-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }

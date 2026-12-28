@@ -24,7 +24,9 @@ test('one indexing worker commits searchable results, queues changes, and keeps 
       let changes = 0;
       let changedDuringScan = false;
       const errors = [];
+      let initialCompletions = 0;
       const indexer = new SessionIndexer({ projectsDir: root,
+        onInitialComplete: () => { initialCompletions++; },
         onStatus: text => {
           if (!changedDuringScan && text.startsWith('Indexing folders')) {
             changedDuringScan = true;
@@ -76,6 +78,7 @@ test('one indexing worker commits searchable results, queues changes, and keeps 
         assert.ok((await failed).error);
         const retry = await indexer.reconcile();
         assert.equal(retry.error, undefined);
+        assert.equal(initialCompletions, 1, 'the startup hook runs once');
         clearInterval(timer);
         await indexer.close();
         db.closeDb();

@@ -374,6 +374,17 @@ function renderProjects(projects, resort) {
     decorateScheduleButton(scheduleBtn, schedulesForFolder(project.projectPath));
     header.appendChild(scheduleBtn);
 
+    // Not for a folder that already sits inside a project, nor for a Claude
+    // worktree shown on its own (Windows paths are not nested above).
+    if (project.projectPath && !rootLabel && !/[\\/]\.claude[\\/]worktrees[\\/]/.test(project.projectPath)) {
+      const createProjectBtn = document.createElement('button');
+      createProjectBtn.className = 'project-create-btn';
+      createProjectBtn.title = 'New project from this folder…';
+      createProjectBtn.setAttribute('aria-label', createProjectBtn.title);
+      createProjectBtn.innerHTML = ICONS.folderPlus(15);
+      header.appendChild(createProjectBtn);
+    }
+
     const settingsBtn = document.createElement('button');
     settingsBtn.className = 'project-settings-btn';
     settingsBtn.title = 'Project settings';
@@ -505,6 +516,13 @@ function rebindSidebarEvents(projects) {
     if (scheduleBtn) {
       scheduleBtn.onclick = (e) => { e.stopPropagation(); showFolderScheduleMenu(project.projectPath, scheduleBtn); };
     }
+    const createProjectBtn = header.querySelector('.project-create-btn');
+    if (createProjectBtn) {
+      createProjectBtn.onclick = (e) => {
+        e.stopPropagation();
+        showNewProjectDialog({ workingDirectory: project.projectPath, attachSessions: true });
+      };
+    }
     const settingsBtn = header.querySelector('.project-settings-btn');
     if (settingsBtn) {
       settingsBtn.onclick = (e) => { e.stopPropagation(); openSettingsViewer('project', project.projectPath); };
@@ -530,7 +548,7 @@ function rebindSidebarEvents(projects) {
       };
     }
     header.onclick = (e) => {
-      if (e.target.closest('.project-new-btn') || e.target.closest('.project-archive-btn') || e.target.closest('.project-settings-btn') || e.target.closest('.project-schedule-btn') || e.target.closest('.project-task-btn')) return;
+      if (e.target.closest('.project-new-btn') || e.target.closest('.project-archive-btn') || e.target.closest('.project-settings-btn') || e.target.closest('.project-schedule-btn') || e.target.closest('.project-task-btn') || e.target.closest('.project-create-btn')) return;
       header.classList.toggle('collapsed');
     };
   }

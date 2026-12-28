@@ -264,6 +264,26 @@ test('enumerated options are validated against what the CLI accepts', () => {
   );
 });
 
+test('workspace-write with no approval chosen asks on request, new, resumed and forked', () => {
+  const approval = (options, isNew = false) => {
+    const args = argsWithoutForcedConfig({ sessionId: ID, isNew, options });
+    const at = args.indexOf('--ask-for-approval');
+    return at === -1 ? null : args[at + 1];
+  };
+  const base = { codexSandbox: 'workspace-write', codexApproval: '' };
+  assert.equal(approval(base, true), 'on-request');
+  assert.equal(approval(base), 'on-request');
+  assert.equal(approval({ ...base, forkFrom: 'x' }, true), 'on-request');
+  assert.equal(approval({ codexSandbox: 'workspace-write' }), 'on-request', 'never saved');
+  assert.equal(approval({ ...base, codexApproval: 'never' }), 'never');
+  assert.equal(approval({ ...base, scheduleId: 's' }, true), null);
+  assert.equal(approval({ ...base, scheduleId: 's', codexApproval: 'never' }, true), 'never');
+  for (const codexSandbox of ['', 'read-only', 'danger-full-access']) {
+    assert.equal(approval({ codexSandbox, codexApproval: '' }, true), null, codexSandbox || 'default');
+  }
+  assert.equal(approval({ ...base, dangerouslySkipPermissions: true }), null);
+});
+
 test('skipping permissions replaces the sandbox and approval flags', () => {
   // Passing both a bypass and a sandbox policy is contradictory.
   const args = argsWithoutForcedConfig({
@@ -276,7 +296,7 @@ test('skipping permissions replaces the sandbox and approval flags', () => {
 test('addDirs splits and trims the same way Claude does, when the sandbox can take them', () => {
   assert.deepEqual(
     argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { codexSandbox: 'workspace-write', addDirs: ' /one , , /two ' } }),
-    ['--sandbox', 'workspace-write', '--add-dir', '/one', '--add-dir', '/two']
+    ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request', '--add-dir', '/one', '--add-dir', '/two']
   );
   assert.deepEqual(
     argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { codexSandbox: 'danger-full-access', addDirs: '/one' } }),

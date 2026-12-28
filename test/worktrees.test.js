@@ -31,7 +31,7 @@ function makeFakeDb(projectsRoot) {
     updateProject: (id, patch) => {
       const row = rows.projects.find(r => r.id === id);
       if (!row) return 0;
-      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir']) {
+      for (const key of ['name', 'status', 'sharedBranch', 'branchName', 'defaultCwd', 'snoozedUntil', 'snoozedAt', 'modified', 'notesDir', 'workdirSince']) {
         if (key in patch) row[key] = patch[key];
       }
       return 1;
@@ -55,6 +55,8 @@ function makeFakeDb(projectsRoot) {
       return 1;
     },
     setSessionAssignment() {},
+    getAllCached: () => [],
+    getAllMeta: () => new Map(),
     listPlanLinks: () => [],
     listSchedules: () => [],
     listSchedulesByProject: () => [],
@@ -307,6 +309,24 @@ test('the worktree holding the notes is kept, and notesDir follows a move', { sk
     projects.stopPlanWatchers();
     t.cleanup();
   }
+});
+
+test('the worktree holding the working directory cannot be removed or detached', { skip }, async () => {
+  const t = await setup();
+  try {
+    const made = await worktrees.createWorktree(t.projectId, { repoPath: t.app, mode: 'new', branch: 'base', attach: true });
+    const wt = made.worktree.path;
+    t.db.updateProject(t.projectId, { defaultCwd: wt });
+    const removed = await worktrees.removeWorktree(t.projectId, wt, { force: true });
+    assert.equal(removed.code, 'WORKDIR', removed.error);
+    assert.ok(fs.existsSync(path.join(wt, 'README.md')), 'nothing was removed');
+    // The folder around the worktree may go (its own row still covers it), then
+    // the row may not.
+    const [carrier] = t.db.listProjectFolders(t.projectId);
+    assert.equal((await projects.detachFolder(t.projectId, carrier.path)).ok, true);
+    assert.equal((await worktrees.detachFromProject(t.projectId, wt)).code, 'WORKDIR');
+    assert.deepEqual(t.db.listProjectFolders(t.projectId).map(x => x.path), [wt]);
+  } finally { t.cleanup(); }
 });
 
 test('lock, unlock, move and repair', { skip }, async () => {
@@ -570,4 +590,24 @@ test('runUserCommand answers even when a command ignores SIGTERM or leaves a pro
   assert.equal(background.ok, true);
   assert.equal(background.output, 'started');
   assert.ok(Date.now() - started < 3000, 'does not wait for the background process');
+});
+
+test('a prune that cannot detach the working directory is refused before anything is dropped', { skip }, async () => {
+  const t = await setup();
+  try {
+    const made = await worktrees.createWorktree(t.projectId, { repoPath: t.app, mode: 'new', branch: 'gone', attach: true });
+    const wt = made.worktree.path;
+    const [carrier] = t.db.listProjectFolders(t.projectId);
+    assert.equal((await projects.attachFolder(t.projectId, { path: t.app })).ok, true);
+    assert.equal((await projects.detachFolder(t.projectId, carrier.path)).ok, true);
+    t.db.updateProject(t.projectId, { defaultCwd: wt });
+    fs.rmSync(wt, { recursive: true, force: true });
+
+    const refused = await worktrees.pruneWorktrees(t.projectId, t.app, { detachStale: true });
+    assert.equal(refused.code, 'WORKDIR', refused.error);
+    assert.equal((await worktrees.prunePreview(t.projectId, t.app)).worktrees.length, 1, 'git record kept');
+    assert.deepEqual(t.db.listProjectFolders(t.projectId).map(x => x.path), [wt, t.app]);
+
+    assert.equal((await worktrees.pruneWorktrees(t.projectId, t.app)).pruned, 1, 'without detaching, it goes through');
+  } finally { t.cleanup(); }
 });
