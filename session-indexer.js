@@ -5,11 +5,12 @@ const { Worker } = require('worker_threads');
 // and filesystem events. Completion means the writes are committed, not merely
 // that the first cache row exists. Only status/counts travel over this channel.
 class SessionIndexer {
-  constructor({ projectsDir, onStatus = () => {}, onChanged = () => {}, onError = console.error }) {
+  constructor({ projectsDir, onStatus = () => {}, onChanged = () => {}, onError = console.error, onInitialComplete = () => {} }) {
     this.options = { projectsDir };
     this.onStatus = onStatus;
     this.onChanged = onChanged;
     this.onError = onError;
+    this.onInitialComplete = onInitialComplete;
     this.pending = new Map();
     this.current = null;
     this.worker = null;
@@ -58,7 +59,8 @@ class SessionIndexer {
         if (msg.type !== 'done' || !this.current) return;
         const job = this.current;
         this.current = null;
-        if (!msg.error && (job.key === 'populate' || job.key === 'reconcile')) this.initialComplete = true;
+        const firstComplete = !this.initialComplete && !msg.error && (job.key === 'populate' || job.key === 'reconcile');
+        if (firstComplete) this.initialComplete = true;
         if (msg.error) this.onError(msg.error);
         else if (msg.changed) this.onChanged();
         if (msg.error || msg.changed || job.reportedProgress || job.key === 'populate') {
@@ -67,6 +69,7 @@ class SessionIndexer {
         }
         job.resolve(msg);
         this.start();
+        if (firstComplete) setImmediate(this.onInitialComplete);
       });
       this.worker.on('error', err => { if (this.worker === worker) this.fail(err); });
       this.worker.on('exit', code => {

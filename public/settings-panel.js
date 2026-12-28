@@ -211,7 +211,7 @@
               <span class="settings-label">Approval</span>
               ${useGlobalCheckbox('codexApproval')}
             </div>
-            <div class="settings-description">When codex stops to ask before running a command</div>
+            <div class="settings-description">When codex stops to ask before running a command. Default means On Request under Workspace Write (schedules excepted), and codex's own config otherwise.</div>
           </div>
           <div class="settings-field-control">
             <select class="settings-select" id="sv-codex-approval" ${fieldDisabled('codexApproval')}>

@@ -55,6 +55,8 @@ contextBridge.exposeInMainWorld('api', {
   attachProjectFolder: (id, spec) => ipcRenderer.invoke('attach-project-folder', id, spec),
   detachProjectFolder: (id, folderPath, opts) => ipcRenderer.invoke('detach-project-folder', id, folderPath, opts),
   setSessionAssignment: (sessionId, projectId, trackId) => ipcRenderer.invoke('set-session-assignment', sessionId, projectId, trackId),
+  assignSessions: (projectId, sessionIds) => ipcRenderer.invoke('assign-sessions', projectId, sessionIds),
+  getSessionCandidates: (folderPath) => ipcRenderer.invoke('get-session-candidates', folderPath),
   getProjectsRoot: () => ipcRenderer.invoke('get-projects-root'),
   getProjectGitStatus: (id, opts) => ipcRenderer.invoke('get-project-git-status', id, opts),
   getProjectGitInfo: (id) => ipcRenderer.invoke('get-project-git-info', id),

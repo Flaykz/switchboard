@@ -48,8 +48,13 @@ function briefRules(project) {
   const memory = file('memory.md');
   if (project.notesDir) {
     const instructions = path.join(project.notesDir, INSTRUCTIONS_FILE);
+    const place = project.workdir
+      ? `- The work happens in ${project.workdir}, the working directory. ${project.root}
+  holds this project's local notes: keep notes and drafts there, not in the working
+  directory or the attached folders.`
+      : '- This folder is the project. Keep notes and drafts here, not in the attached folders.';
     return `## Working rules
-- This folder is the project. Keep notes and drafts here, not in the attached folders.
+${place}
   The plan, its tracker and the todos are the exception: they are kept in a repository.
 - Plan: ${plan}
 - Tracker: ${tracker}
@@ -64,8 +69,13 @@ function briefRules(project) {
 `;
   }
   const rules = trackingRules({ plan, tracker, todos, progressNote: 'Switchboard reads this file to show progress.' });
+  const place = project.workdir
+    ? `- The work happens in ${project.workdir}, the working directory. ${project.root}
+  holds this project's local notes: keep plans, notes and drafts there, not in the
+  working directory or the attached folders.`
+    : '- This folder is the project. Keep plans, notes and drafts here, not in the attached folders.';
   return `## Working rules
-- This folder is the project. Keep plans, notes and drafts here, not in the attached folders.
+${place}
 ${rules.writing}- Anything you want to remember across sessions goes in ${memory}.
 ${rules.reading}`;
 }

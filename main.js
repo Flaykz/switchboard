@@ -284,6 +284,7 @@ const sessionIndexer = new SessionIndexer({
   onStatus: (text, type) => sessionCache.sendStatus(text, type),
   onChanged: () => sessionCache.notifyRendererProjectsChanged('sessions'),
   onError: err => log.error('[indexer]', err),
+  onInitialComplete: () => projects.catchUpWorkdirSessions(),
 });
 sessionCache.init({
   indexer: sessionIndexer,
@@ -296,6 +297,8 @@ sessionCache.init({
     deleteSearchFolder, deleteSearchSession, upsertSearchEntries,
     setFolderMeta, getAllFolderMeta, getAllMeta, getAllCached, getSetting, setSetting, getMeta, setName,
     updateCachedAiTitle, updateSearchTitle,
+    listProjects: dbModule.listProjects, assignFreeSessions: dbModule.assignFreeSessions,
+    withImmediateTransaction: dbModule.withImmediateTransaction,
   },
 });
 const { refreshFolder, reconcileCacheFromFilesystem, buildProjectsFromCache,
@@ -449,6 +452,8 @@ ipcMain.handle('set-session-assignment', guarded((sessionId, projectId, trackId)
   }
   return result;
 }));
+ipcMain.handle('assign-sessions', guarded((projectId, sessionIds) => projects.assignSessions(projectId, sessionIds)));
+ipcMain.handle('get-session-candidates', guarded((folderPath) => projects.sessionCandidates(folderPath)));
 // Scheduled tasks. The tick that fires them is startScheduleTicker below.
 ipcMain.handle('list-schedules', guarded(() => projects.listSchedules()));
 ipcMain.handle('create-schedule', guarded((spec) => projects.createSchedule(spec || {})));
@@ -1324,11 +1329,20 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
     const source = getMeta(sessionOptions.forkFrom);
     if (source?.projectId) sessionOptions = { ...sessionOptions, projectId: source.projectId, trackId: source.trackId || null };
   }
+  let launchProjectId = null;
   if (!isPlainTerminal) {
-    const launchProjectId = sessionOptions?.projectId || getMeta(sessionId)?.projectId || null;
+    try {
+      launchProjectId = sessionOptions?.projectId
+        || projects.launchProjectId(sessionId, projectPath, { isNew: startFresh, forkFrom: sessionOptions?.forkFrom });
+    } catch (err) {
+      log.error('[projects] could not resolve the project', err);
+    }
     if (launchProjectId) {
       try {
-        const ctx = projects.launchContext(launchProjectId, projectPath);
+        // Claude makes the --worktree checkout only once it runs.
+        const newWorktree = startFresh && !!sessionOptions?.worktree
+          && (cachedSession?.runtime || sessionOptions.runtime || DEFAULT_HARNESS) === DEFAULT_HARNESS;
+        const ctx = projects.launchContext(launchProjectId, projectPath, { newWorktree });
         if (ctx && ctx.addDirs.length) {
           sessionOptions = { ...(sessionOptions || {}), addDirs: projects.mergeAddDirs(sessionOptions?.addDirs, ctx.addDirs) };
           projectEnv = ctx.env;
@@ -1533,7 +1547,7 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
     // Plain terminals have no transcript row to carry their project filing.
     // Keep the launch context on the live PTY so renderer reloads can put a
     // terminal started in an attached folder back into the same project/track.
-    projectId: sessionOptions?.projectId || null,
+    projectId: sessionOptions?.projectId || launchProjectId,
     trackId: sessionOptions?.trackId || null,
     // Set for a harness whose real session id only appears once its transcript
     // does; cleared by resolvePendingLaunches when the transcript is matched.
@@ -1956,12 +1970,11 @@ function resolvePendingLaunches(candidatePaths) {
       session.pendingLaunch = null;
       activeSessions.delete(tempId);
       activeSessions.set(realId, session);
-      if (session.projectId) {
-        try {
-          moveSessionAssignment(tempId, realId);
-          rekeyPlanLinks(tempId, realId);
-        } catch (err) { log.error('[projects] assignment move failed', err); }
-      }
+      // Also without a project: a removal has to follow the session.
+      try {
+        moveSessionAssignment(tempId, realId);
+        rekeyPlanLinks(tempId, realId);
+      } catch (err) { log.error('[projects] assignment move failed', err); }
       try { dbModule.rekeyScheduleSession(tempId, realId); } catch (err) { log.error('[schedule] rekey failed', err); }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('session-detected', tempId, realId);

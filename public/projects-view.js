@@ -1265,7 +1265,7 @@ function applyGitStatus(project) {
   for (const folder of project.folders || []) {
     const sel = `[data-path="${CSS.escape(folder.path)}"]`;
     projectViewer.querySelectorAll(`.ws-chip${sel} .ws-chip-label`).forEach(el => { el.textContent = folderChipLabel(project, folder); });
-    projectViewer.querySelectorAll(`.ws-frow${sel}[data-detail="mode"] .ws-card-meta`).forEach(el => { el.textContent = folderModeText(project, folder); });
+    projectViewer.querySelectorAll(`.ws-frow${sel}[data-detail="mode"] .ws-frow-mode`).forEach(el => { el.textContent = folderModeText(project, folder); });
     projectViewer.querySelectorAll(`.ws-frow${sel}[data-detail="settings"] .ws-frow-detail`).forEach(el => { el.textContent = folderSettingsText(project, folder); });
   }
 }
@@ -2615,7 +2615,7 @@ function renderSideCards(project, side) {
         <div class="ws-frow" data-path="${escapeHtml(f.path)}" data-detail="mode" title="${escapeHtml(f.path)}">
           <span class="ws-frow-icon ${f.mode === 'worktree' ? 'is-worktree' : ''}">${f.mode === 'worktree' ? PICONS.branch(13) : PICONS.folder(13)}</span>
           <span class="ws-frow-name">${escapeHtml(pathBasename(f.path))}</span>
-          <span class="ws-card-meta mono">${escapeHtml(folderModeText(project, f))}</span>
+          <span class="ws-card-meta mono ws-frow-mode">${escapeHtml(folderModeText(project, f))}</span>${f === splitFolders(project).working ? '<span class="ws-flex"></span><span class="ws-card-meta ws-frow-tag">working directory</span>' : ''}
         </div>`).join('') : '<div class="ws-card-text muted">No folders attached. Sessions run in the project folder.</div>'}
     </div>
     <div class="ws-card ws-added-files-card">
@@ -2711,13 +2711,14 @@ function renderSettings(project, body) {
           <div class="ws-row-v" id="ws-set-notes"></div>
         </div>
         <div class="ws-row">
-          <div class="ws-row-k"><b>Sessions start in</b><span>A track can pick its own.</span></div>
+          <div class="ws-row-k" title="A change applies to new sessions only: earlier ones resume where they were launched."><b>Working directory</b><span>New sessions start here. A track can pick its own (Start in).</span></div>
           <div class="ws-row-v" id="ws-set-cwd"></div>
         </div>
+        <div id="ws-set-workdir"></div>
         ${project.notesDir ? agentInstructionsRowHtml() : ''}
       </div>
 
-      <div class="ws-sec"><span>Folders</span><button type="button" class="ws-ghost ws-ghost--sm ws-ghost--accent" id="ws-set-attach">${PICONS.plus(11)}<span>Attach folder…</span></button></div>
+      <div class="ws-sec"><span>Additional folders</span><button type="button" class="ws-ghost ws-ghost--sm ws-ghost--accent" id="ws-set-attach">${PICONS.plus(11)}<span>Attach folder…</span></button></div>
       <div class="ws-card">
         <div id="ws-set-folders"></div>
         <div class="ws-row" id="ws-set-branch-row">
@@ -2761,15 +2762,16 @@ function renderSettings(project, body) {
   if (project.notesDir) loadAgentInstructionsRow(project, q('#ws-set-agents'));
   renderNotesSettingsRow(project, q('#ws-set-notes'), q('#ws-set-notes-state'));
 
-  q('#ws-set-cwd').appendChild(buildCwdField(project, project.defaultCwd, `Project folder (${pathBasename(project.root)})`, [], async (defaultCwd) => {
+  const cwdField = buildCwdField(project, project.defaultCwd, `None: project folder (${pathBasename(project.root)})`, [], async (defaultCwd, select) => {
     const result = await window.api.updateProject(project.id, { defaultCwd });
-    if (result?.error) { alert(result.error); return; }
+    if (result?.error) { alert(result.error); select.value = project.defaultCwd || ''; return; }
     loadProjects();
-  }));
+  }, 'Working directory');
+  // An id, so the page rebuilt after a change keeps the focus on it.
+  cwdField.querySelector('select').id = 'ws-set-cwd-select';
+  q('#ws-set-cwd').appendChild(cwdField);
 
-  const foldersEl = q('#ws-set-folders');
-  if (!(project.folders || []).length) foldersEl.innerHTML = '<div class="ws-item ws-item--empty">None attached. Sessions run in the project folder.</div>';
-  for (const folder of project.folders || []) {
+  const folderRow = (folder, { detachable }) => {
     const row = document.createElement('div');
     row.className = 'ws-item ws-frow';
     row.dataset.path = folder.path;
@@ -2779,11 +2781,17 @@ function renderSettings(project, body) {
       `<span class="ws-frow-name">${escapeHtml(pathBasename(folder.path))}</span>` +
       `<span class="ws-card-meta mono ws-frow-detail">${escapeHtml(folderSettingsText(project, folder))}</span>` +
       `<button type="button" class="ws-ghost ws-ghost--sm ws-item-open" title="Open in Finder">${PICONS.open(11)}<span>Open</span></button>` +
-      `<button type="button" class="ws-ghost ws-ghost--sm ws-item-x" title="Detach">${PICONS.x(12)}</button>`;
+      (detachable ? `<button type="button" class="ws-ghost ws-ghost--sm ws-item-x" title="Detach">${PICONS.x(12)}</button>` : '');
     row.querySelector('.ws-item-open').onclick = () => window.api.openPath(folder.path);
-    row.querySelector('.ws-item-x').onclick = () => detachFolderFlow(project, folder);
-    foldersEl.appendChild(row);
-  }
+    if (detachable) row.querySelector('.ws-item-x').onclick = () => detachFolderFlow(project, folder);
+    return row;
+  };
+  // The working directory has no Detach: another one has to be chosen first.
+  const { working, additional } = splitFolders(project);
+  if (working) q('#ws-set-workdir').appendChild(folderRow(working, { detachable: false }));
+  const foldersEl = q('#ws-set-folders');
+  if (!additional.length) foldersEl.innerHTML = '<div class="ws-item ws-item--empty">None. Add any other folder the sessions need.</div>';
+  for (const folder of additional) foldersEl.appendChild(folderRow(folder, { detachable: true }));
   q('#ws-set-attach').onclick = () => attachFolderAsk(project);
 
   // Worktree branch: the name saves on Enter or blur, the switch saves at once.
@@ -3492,7 +3500,7 @@ function trackMenuItems(project, track) {
     { label: 'Show all sessions', icon: PICONS.list(14), onClick: () => openTrackInPanes(project, track.id) },
     { sep: true },
     { label: 'Rename…', icon: PICONS.pencil(14), onClick: () => renameTrackFlow(project, track) },
-    { label: 'Sessions start in', icon: PICONS.folder(14), hint: track.cwd ? pathBasename(track.cwd) : 'default',
+    { label: 'Start in', icon: PICONS.folder(14), hint: track.cwd ? pathBasename(track.cwd) : 'default',
       submenu: cwdOptions.map(o => ({ label: o.label, muted: (track.cwd || null) === o.value, hint: (track.cwd || null) === o.value ? 'current' : '', onClick: () => patch({ cwd: o.value }) })) },
     { label: 'CLI', icon: PICONS.terminal(14), hint: track.cli ? (track.cli === 'codex' ? 'Codex' : 'Claude') : 'ask',
       submenu: [
@@ -3628,7 +3636,7 @@ function showPromptDialog({ title, label, value = '', placeholder = '', confirm 
 }
 
 async function promptNewTrack(project) {
-  const name = await showPromptDialog({ title: 'New track', label: 'Name', placeholder: 'Build', confirm: 'Create', help: 'A track is one line of work inside the project, with its own sessions. It starts in the project folder unless you change it.' });
+  const name = await showPromptDialog({ title: 'New track', label: 'Name', placeholder: 'Build', confirm: 'Create', help: 'A track is one line of work inside the project, with its own sessions. It starts in the project\'s working directory unless you change it.' });
   if (!name) return;
   const result = await window.api.createTrack(project.id, { name, cwd: null });
   if (result?.error) { alert(result.error); return; }
@@ -3665,6 +3673,9 @@ async function attachFolderFlow(project, mode, folderPath = null) {
 }
 
 async function detachFolderFlow(project, folder) {
+  // No question about a detach that cannot happen.
+  const refusal = workdirDetachRefusal(project, folder);
+  if (refusal) { alert(refusal); return; }
   let opts = {};
   if (folder.mode === 'worktree') {
     opts = { removeWorktree: confirm(`Detach ${pathBasename(folder.path)}.\n\nAlso remove the checkout at ${folder.path}?\nOK removes it (the branch "${folder.branch}" stays). Cancel keeps it on disk.`) };
@@ -4062,16 +4073,18 @@ async function removeProjectFlow(project) {
   loadProjects();
 }
 
-// --- "Sessions start in" select (shared by settings rows) ---
+// --- Working directory / "Start in" select (shared by settings rows) ---
 
-function buildCwdField(project, current, firstOptionLabel, extraOptions, onChange) {
+function buildCwdField(project, current, firstOptionLabel, extraOptions, onChange, labelText = 'Start in') {
   const field = document.createElement('div');
   field.className = 'ws-cwd';
   const label = document.createElement('label');
   label.className = 'ws-label';
-  label.textContent = 'Sessions start in';
+  label.textContent = labelText;
   const select = document.createElement('select');
   select.className = 'ws-select';
+  // The rows hide the label.
+  select.setAttribute('aria-label', labelText);
   const options = [{ value: '', label: firstOptionLabel }, ...(extraOptions || [])];
   for (const folder of project.folders || []) {
     if (!options.some(o => o.value === folder.path)) options.push({ value: folder.path, label: pathBasename(folder.path) });
@@ -4084,7 +4097,7 @@ function buildCwdField(project, current, firstOptionLabel, extraOptions, onChang
     o.selected = (current || '') === opt.value;
     select.appendChild(o);
   }
-  select.onchange = () => onChange(select.value || null);
+  select.onchange = () => onChange(select.value || null, select);
   field.append(label, select);
   return field;
 }
@@ -4110,424 +4123,4 @@ function showMovePopover(session, anchor) {
   const items = sessionMoveItems(session);
   if (!items.length) items.push({ label: 'No projects yet. Create one from the Projects tab.', disabled: true });
   showContextMenu(items, { anchor });
-}
-
-// --- New project dialog ---
-
-function slugifyClient(name) {
-  let slug = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  if (slug.length > 60) slug = slug.slice(0, 60).replace(/-+$/g, '');
-  return slug || 'project';
-}
-
-/**
- * New project: a form on the left, and on the right what Create will make:
- * the project folder and its files, each worktree on its branch, and folders
- * used in place. Pass `folders` to open
- * with folders already attached (a "new project from this folder" flow).
- */
-async function showNewProjectDialog({ name: initialName = '', folders: initialFolders = [] } = {}) {
-  const overlay = document.createElement('div');
-  overlay.className = 'add-project-overlay np-overlay';
-
-  const dialog = document.createElement('div');
-  dialog.className = 'add-project-dialog np-dialog';
-  dialog.innerHTML = `
-    <div class="np-form">
-      <h3>New project</h3>
-      <label class="new-project-label" for="np-name">Name</label>
-      <div class="folder-input-row">
-        <input type="text" id="np-name" placeholder="Website redesign" autocomplete="off" spellcheck="false" value="${escapeHtml(initialName)}">
-      </div>
-      <div class="np-row-head">
-        <label class="new-project-label">Works in</label>
-        <button type="button" class="np-link" id="np-add-folder">${PICONS.plus(11)}<span>Add folder</span></button>
-      </div>
-      <div class="np-folders" id="np-folders"></div>
-      <div class="np-branch-line" id="np-branch-line" style="display:none;"></div>
-      <div class="np-branch" id="np-branch" style="display:none;">
-        <label class="new-project-label" for="np-branch-name">Worktree branch</label>
-        <div class="np-inline">
-          <input type="text" id="np-branch-name" class="np-input mono" spellcheck="false" title="One branch name for every worktree">
-          <label class="ws-check"><input type="checkbox" id="np-shared-branch" checked> Same branch in every repo</label>
-        </div>
-        <div class="np-help" id="np-branch-help"></div>
-      </div>
-      <label class="new-project-label" for="np-notes">Plan and todos</label>
-      <select class="ws-select" id="np-notes"></select>
-      <div class="np-help" id="np-notes-help"></div>
-      <div class="notes-preview" id="np-notes-preview"></div>
-      <div class="notes-reference" id="np-notes-ref"></div>
-      <div class="add-project-error" id="np-error"></div>
-      <div class="add-project-actions">
-        <button class="add-project-cancel-btn" type="button">Cancel</button>
-        <button class="add-project-add-btn" type="button">Create project</button>
-      </div>
-    </div>
-    <div class="np-preview" id="np-preview"></div>
-  `;
-  overlay.appendChild(dialog);
-  document.body.appendChild(overlay);
-
-  const q = (sel) => dialog.querySelector(sel);
-  const nameInput = q('#np-name');
-  const foldersEl = q('#np-folders');
-  const branchSection = q('#np-branch');
-  const branchLine = q('#np-branch-line');
-  const branchInput = q('#np-branch-name');
-  const sharedBox = q('#np-shared-branch');
-  const branchHelp = q('#np-branch-help');
-  const errorEl = q('#np-error');
-  const previewEl = q('#np-preview');
-  const createBtn = q('.add-project-add-btn');
-  const notesSelect = q('#np-notes');
-  const notesHelp = q('#np-notes-help');
-  const notesPreviewEl = q('#np-notes-preview');
-  const notesRefEl = q('#np-notes-ref');
-  let notesFolder = ''; // '' keeps the plan and todos in the project folder
-  let addReference = false;
-  let creating = false;
-  const notes = createNotesPreview({ onChange: renderNotes });
-
-  // mode is null until the folder is known: a plain folder becomes in-place on
-  // its own, a repository asks. A caller may decide up front with f.mode.
-  const folders = initialFolders.map(f => ({ path: f.path, mode: f.mode || null, branch: '', git: null, envFiles: [], copyEnv: new Set() }));
-  let root = '~/Switchboard';
-  try { root = (await window.api.getProjectsRoot()) || root; } catch {}
-  const shortPath = (p) => (typeof shortProjectPath === 'function' ? shortProjectPath(p) : p);
-  const slug = () => slugifyClient(nameInput.value);
-  const branchName = () => (sharedBox.checked && branchInput.value.trim()) || slug();
-  // With one shared name every worktree uses it; otherwise each repo names its own, defaulting to the slug.
-  const branchFor = (folder) => (sharedBox.checked ? branchName() : (folder.branch.trim() || slug()));
-  const hasWorktree = () => folders.some(f => f.mode === 'worktree');
-
-  function renderBranchLine() {
-    const any = hasWorktree();
-    branchLine.style.display = any ? '' : 'none';
-    if (!any) branchSection.style.display = 'none';
-    branchLine.innerHTML = sharedBox.checked
-      ? `Worktrees use branch <b class="mono">${escapeHtml(branchName())}</b> · <button type="button" class="np-link" id="np-branch-change">Change</button>`
-      : `Each worktree names its own branch · <button type="button" class="np-link" id="np-branch-change">Change</button>`;
-    branchLine.querySelector('#np-branch-change').onclick = () => {
-      const open = branchSection.style.display === 'none';
-      branchSection.style.display = open ? '' : 'none';
-      if (open && sharedBox.checked) branchInput.focus();
-    };
-    branchInput.placeholder = slug();
-    branchInput.style.display = sharedBox.checked ? '' : 'none';
-    branchHelp.textContent = sharedBox.checked
-      ? 'One branch name, checked out in every worktree.'
-      : 'Each worktree gets its own branch. Name them on the rows above; empty means the project name.';
-  }
-
-  function renderFolders() {
-    foldersEl.replaceChildren();
-    if (!folders.length) {
-      const none = document.createElement('div');
-      none.className = 'np-folder-none';
-      none.textContent = 'None yet. A project can work in its own folder alone.';
-      foldersEl.appendChild(none);
-    }
-    for (const folder of folders) {
-      const isRepo = folder.git?.git === true;
-      const asking = folder.mode === null && isRepo;
-      const row = document.createElement('div');
-      row.className = 'np-folder' + (asking ? ' np-folder--ask' : '');
-      row.dataset.path = folder.path;
-      let detail;
-      if (folder.git === null) detail = shortPath(folder.path) + ' · checking…';
-      else if (folder.mode === 'worktree') detail = `worktree · repos/${pathBasename(folder.path)} · ${branchFor(folder)}`;
-      else if (isRepo) detail = `${asking ? '' : 'in place · '}on ${folder.git.branch} · ${shortPath(folder.path)}`;
-      else detail = `in place · ${shortPath(folder.path)}`;
-      row.innerHTML = `<span class="np-folder-icon${folder.mode === 'worktree' ? ' is-worktree' : ''}">${folder.mode === 'worktree' ? PICONS.branch(13) : PICONS.folder(13)}</span>` +
-        `<span class="np-folder-name">${escapeHtml(pathBasename(folder.path))}</span>` +
-        `<span class="np-folder-path mono" title="${escapeHtml(folder.path)}">${escapeHtml(detail)}</span>`;
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'np-x';
-      remove.title = 'Remove';
-      remove.innerHTML = '&times;';
-      remove.onclick = () => { folders.splice(folders.indexOf(folder), 1); renderFolders(); renderPreview(); };
-      row.appendChild(remove);
-      if (asking) {
-        // The one decision a repository needs, asked once, where it matters.
-        const ask = document.createElement('div');
-        ask.className = 'np-ask';
-        ask.innerHTML = `<div class="np-ask-q">This is a git repository. How should the project work in it?</div>
-          <div class="np-ask-opts">
-            <div class="np-ask-opt"><button type="button" class="ws-btn np-ask-btn" data-mode="in-place">As it is</button><div class="np-help">Sessions work in the folder, on whatever is checked out.</div></div>
-            <div class="np-ask-opt"><button type="button" class="ws-btn np-ask-btn np-ask-btn--wt" data-mode="worktree">New worktree</button><div class="np-help">A worktree under the project on its branch. Your checkout is untouched.</div></div>
-          </div>`;
-        ask.querySelectorAll('.np-ask-btn').forEach(btn => { btn.onclick = () => { folder.mode = btn.dataset.mode; renderFolders(); renderPreview(); }; });
-        row.appendChild(ask);
-      }
-      // git worktree add checks out tracked files only, so the repository's
-      // .env stays behind. Offer the ones it has; an in-place folder keeps its
-      // own and needs nothing.
-      if (folder.mode === 'worktree' && folder.envFiles.length) {
-        const env = document.createElement('div');
-        env.className = 'np-folder-env';
-        const toolbar = document.createElement('div');
-        toolbar.className = 'np-env-toolbar';
-        const title = document.createElement('span');
-        title.className = 'np-env-title';
-        title.textContent = 'Environment files';
-        const count = document.createElement('span');
-        count.className = 'np-env-count';
-        count.setAttribute('aria-live', 'polite');
-        const actions = document.createElement('div');
-        actions.className = 'np-env-actions';
-        const all = document.createElement('button');
-        all.type = 'button';
-        all.className = 'np-link';
-        all.textContent = 'Select all';
-        const none = document.createElement('button');
-        none.type = 'button';
-        none.className = 'np-link';
-        none.textContent = 'Select none';
-        actions.append(all, none);
-        toolbar.append(title, count, actions);
-        const help = document.createElement('div');
-        help.className = 'np-env-help';
-        help.textContent = 'Copy selected files into the new worktree. Existing files are kept.';
-        const boxes = document.createElement('div');
-        boxes.className = 'np-env-files';
-        boxes.setAttribute('role', 'group');
-        boxes.setAttribute('aria-label', `Environment files for ${pathBasename(folder.path)}`);
-        const inputs = [];
-        const updateSelection = () => {
-          const selected = folder.envFiles.filter(name => folder.copyEnv.has(name)).length;
-          count.textContent = `${selected} of ${folder.envFiles.length} selected`;
-          all.disabled = selected === folder.envFiles.length;
-          none.disabled = selected === 0;
-        };
-        const selectFiles = selected => {
-          folder.copyEnv = new Set(selected ? folder.envFiles : []);
-          for (const input of inputs) input.checked = selected;
-          updateSelection();
-          renderPreview();
-        };
-        all.onclick = () => selectFiles(true);
-        none.onclick = () => selectFiles(false);
-        for (const name of folder.envFiles) {
-          const label = document.createElement('label');
-          label.className = 'ws-check np-env-file';
-          const box = document.createElement('input');
-          box.type = 'checkbox';
-          box.checked = folder.copyEnv.has(name);
-          box.onchange = () => {
-            if (box.checked) folder.copyEnv.add(name); else folder.copyEnv.delete(name);
-            updateSelection();
-            renderPreview();
-          };
-          inputs.push(box);
-          label.appendChild(box);
-          label.appendChild(Object.assign(document.createElement('span'), { className: 'mono', textContent: name }));
-          boxes.appendChild(label);
-        }
-        updateSelection();
-        env.append(toolbar, help, boxes);
-        row.appendChild(env);
-      }
-      if (folder.mode === 'worktree' && !sharedBox.checked) {
-        const line = document.createElement('div');
-        line.className = 'np-folder-branch';
-        line.innerHTML = `${PICONS.branch(11)}<span>branch</span>`;
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'np-input mono';
-        input.spellcheck = false;
-        input.placeholder = slug();
-        input.value = folder.branch;
-        input.oninput = () => { folder.branch = input.value; renderPreview(); };
-        line.appendChild(input);
-        row.appendChild(line);
-      }
-      foldersEl.appendChild(row);
-    }
-    renderBranchLine();
-    renderNotesSelect();
-    updateCreateButton();
-  }
-
-  function updateCreateButton() {
-    const undecided = folders.some(f => f.mode === null && f.git?.git === true);
-    createBtn.disabled = creating || undecided || notes.state.loading;
-    createBtn.title = undecided ? 'Choose how to work in each repository first.'
-      : notes.state.loading ? 'Checking the plan and todos folder…' : '';
-  }
-
-  function renderNotesSelect() {
-    const options = notesFolderOptions(folders);
-    // The chosen folder was removed, or is no longer used in place.
-    if (!options.some(o => o.value === notesFolder)) chooseNotesFolder('');
-    notesSelect.replaceChildren(...options.map(o => Object.assign(document.createElement('option'), { value: o.value, textContent: o.label })));
-    notesSelect.value = notesFolder;
-    notesHelp.textContent = notesFolder
-      ? 'Kept in docs/switchboard of the repository, to be versioned with it.'
-      : options.length > 1
-        ? 'Kept in the project folder, on this machine only.'
-        : 'Kept in the project folder. Add a git repository, used as it is, to keep them there.';
-  }
-
-  function chooseNotesFolder(folderPath) {
-    notesFolder = folderPath;
-    // The box was ticked for the files of another folder.
-    addReference = false;
-    if (folderPath) notes.load({ folder: folderPath });
-    else notes.clear();
-  }
-
-  function renderNotes(state) {
-    renderNotesPreview(notesPreviewEl, state);
-    renderReferenceOption(notesRefEl, state.result?.reference, addReference, (checked) => { addReference = checked; });
-    updateCreateButton();
-  }
-
-  function renderPreview() {
-    const s = slug();
-    const worktrees = folders.filter(f => f.mode === 'worktree');
-    // A repository still being asked about is left out until it is decided.
-    const inPlace = folders.filter(f => f.mode === 'in-place' || (f.mode === null && f.git?.git !== true));
-    const tree = [
-      `<span class="np-tree-root">${escapeHtml(shortPath(root))}/${escapeHtml(s)}/</span>`,
-      `<span class="np-tree-item">CLAUDE.md <em>· the brief, read by every session</em></span>`,
-      `<span class="np-tree-item">AGENTS.md <em>· the same brief, for Codex</em></span>`,
-      notesFolder
-        ? `<span class="np-tree-item">memory.md <em>· when a session needs it</em></span>`
-        : `<span class="np-tree-item">plan.md <em>· todos.md · when a session needs them</em></span>`,
-    ];
-    if (worktrees.length) {
-      tree.push(`<span class="np-tree-item np-tree-dir">repos/</span>`);
-      for (const f of worktrees) {
-        tree.push(`<span class="np-tree-sub">${PICONS.branch(11)}${escapeHtml(pathBasename(f.path))} <em>· branch ${escapeHtml(branchFor(f))}</em></span>`);
-        const env = f.envFiles.filter(name => f.copyEnv.has(name));
-        if (env.length) tree.push(`<span class="np-tree-sub np-tree-env"><em>copied in: ${escapeHtml(env.join(', '))}</em></span>`);
-      }
-    }
-    previewEl.innerHTML = `
-      <div class="np-preview-title">What you get</div>
-      <div class="np-tree mono">${tree.join('')}</div>
-      ${inPlace.length ? `<div class="np-preview-sec"><span class="np-preview-label">Also works in place</span>${inPlace.map(f => `<span class="np-preview-row mono" title="${escapeHtml(f.path)}">${PICONS.folder(11)}<span>${escapeHtml(shortPath(f.path))}</span></span>`).join('')}</div>` : ''}
-      <div class="np-preview-foot">Sessions start in the project folder and can read every folder listed here.</div>`;
-  }
-
-  function showError(text) {
-    errorEl.textContent = text;
-    errorEl.style.display = text ? 'block' : 'none';
-  }
-
-  function close() {
-    overlay.remove();
-    document.removeEventListener('keydown', onKey);
-  }
-
-  async function addFolder(folderPath) {
-    if (!folderPath || folders.some(f => f.path === folderPath)) return;
-    const folder = { path: folderPath, mode: null, branch: '', git: null, envFiles: [], copyEnv: new Set() };
-    folders.push(folder);
-    renderFolders();
-    renderPreview();
-    // A worktree only gets the repository's tracked files, so ask the folder
-    // what .env files it has at the same time as its git state.
-    const [git, env] = await Promise.all([
-      window.api.getFolderGitStatus(folderPath).catch(() => ({ git: false })),
-      window.api.listEnvFiles(folderPath).catch(() => null),
-    ]);
-    folder.git = git || { git: false };
-    folder.envFiles = env?.files || [];
-    folder.copyEnv = new Set(env?.defaults || []);
-    if (!folder.git?.git && folder.mode === null) folder.mode = 'in-place';
-    if (folders.includes(folder)) { renderFolders(); renderPreview(); }
-  }
-
-  async function create() {
-    // Enter reaches here too: it must neither start a second creation nor get
-    // past a disabled button.
-    if (creating || createBtn.disabled) return;
-    const name = nameInput.value.trim();
-    if (!name) { showError('Give the project a name.'); nameInput.focus(); return; }
-    showError('');
-    // What the user agreed to is what is on screen now.
-    const reference = addReference && notesFolder ? referenceOfferModel(notes.state.result?.reference).files : null;
-    creating = true;
-    updateCreateButton();
-    createBtn.textContent = hasWorktree() ? 'Creating worktrees…' : 'Creating…';
-    let result;
-    try {
-      result = await window.api.createProject({
-        name,
-        folders: folders.map(f => ({
-          path: f.path,
-          mode: f.mode || 'in-place',
-          branch: f.mode === 'worktree' && !sharedBox.checked ? f.branch.trim() : '',
-          copyEnv: f.mode === 'worktree' ? f.envFiles.filter(name => f.copyEnv.has(name)) : [],
-        })),
-        sharedBranch: sharedBox.checked,
-        branchName: branchInput.value.trim(),
-        ...(notesFolder ? { notesFolder } : {}),
-      });
-    } catch (err) {
-      result = { error: err.message };
-    }
-    if (!result?.ok) {
-      creating = false;
-      createBtn.textContent = 'Create project';
-      updateCreateButton();
-      showError(result?.error || 'Could not create the project.');
-      return;
-    }
-    const referenceProblem = reference ? await addReferenceAfterCreate(result.project.id, reference) : null;
-    close();
-    projectsUi.selectedProjectId = result.project?.id || null;
-    setProjectTab(projectsUi.selectedProjectId, 'overview');
-    saveProjectsUi();
-    await loadProjects();
-    const tab = document.querySelector('.sidebar-tab[data-tab="projects"]');
-    if (tab && activeTab !== 'projects') tab.click();
-    else showProjectOverview();
-    const problems = [];
-    if (result.errors?.length) {
-      problems.push(`Some worktrees could not be made:\n\n${result.errors.join('\n')}\n\nAttach them again from the project settings.`);
-    }
-    if (result.notesErrors?.length) {
-      problems.push(`The plan and todos folder is not fully set up:\n\n${result.notesErrors.join('\n')}`);
-    }
-    if (referenceProblem) problems.push(referenceProblem);
-    if (problems.length) alert(`Project created.\n\n${problems.join('\n\n')}`);
-  }
-
-  q('#np-add-folder').onclick = async () => addFolder(await window.api.browseFolder());
-  q('.add-project-cancel-btn').onclick = close;
-  createBtn.onclick = create;
-  notesSelect.onchange = () => {
-    chooseNotesFolder(notesSelect.value);
-    renderNotesSelect();
-    renderPreview();
-  };
-  nameInput.addEventListener('input', () => { renderBranchLine(); renderPreview(); });
-  branchInput.addEventListener('input', () => { renderBranchLine(); renderPreview(); });
-  sharedBox.addEventListener('change', () => { renderFolders(); renderPreview(); });
-
-  function onKey(e) {
-    if (e.key === 'Escape') close();
-    if (e.key === 'Enter' && (document.activeElement === nameInput || document.activeElement === branchInput)) create();
-  }
-  document.addEventListener('keydown', onKey);
-
-  renderFolders();
-  renderPreview();
-  for (const folder of folders) {
-    Promise.all([
-      window.api.getFolderGitStatus(folder.path).catch(() => ({ git: false })),
-      window.api.listEnvFiles(folder.path).catch(() => null),
-    ]).then(([git, env]) => {
-      folder.git = git || { git: false };
-      folder.envFiles = env?.files || [];
-      folder.copyEnv = new Set(env?.defaults || []);
-      if (!folder.git?.git && folder.mode === null) folder.mode = 'in-place';
-      renderFolders(); renderPreview();
-    }).catch(() => {});
-  }
-  nameInput.focus();
 }

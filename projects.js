@@ -29,6 +29,9 @@ const projectInstructions = require('./project-instructions');
 const projectReference = require('./project-reference');
 const { readPreviewFile } = require('./project-files');
 const sessionConfig = require('./public/session-config');
+const {
+  createResolver, createWorkdirMatcher, fileSessions, directoryMatch, otherCheckoutTest, realOrResolved, isInside,
+} = require('./project-membership');
 
 const DEFAULT_ROOT_NAME = 'Switchboard';
 const REPOS_DIR = 'repos';
@@ -115,14 +118,23 @@ const MANAGED_END = '<!-- /switchboard:managed -->';
 const MANAGED_NOTE = '<!-- Managed by Switchboard: this block is replaced on update. Put your own notes outside it. -->';
 const BRIEF_FILES = ['CLAUDE.md', 'AGENTS.md'];
 
-function foldersSection(folderPaths, notesDir) {
+function foldersSection(folderPaths, notesDir, workdir = null) {
   const lines = ['## Attached folders'];
+  if (workdir) {
+    lines.unshift('## Working directory',
+      `${workdir} is where the work of this project happens. Unless the user specifies otherwise, interpret their requests in the context of this directory. The first time you work in it in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there.`,
+      '');
+  }
   if (!folderPaths.length) {
-    lines.push('No folders are attached yet. Attach the repos this project works in from the project settings in Switchboard.');
+    lines.push(workdir ? 'No other folders are attached.' : 'No folders are attached yet. Attach the repos this project works in from the project settings in Switchboard.');
   } else {
     const holds = notesDir ? 'notes, drafts' : 'plans, notes, drafts';
-    lines.push(`These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The project folder holds shared ${holds}, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.`);
+    const holder = workdir ? 'notes folder' : 'project folder';
+    lines.push(`These attached folders are part of the project's working context. Unless the user specifies otherwise, interpret their requests—including questions, explanations, investigations, reviews, planning, and changes—in the context of these folders. Inspect the relevant attached folders to understand the request and ground your response in their contents. The ${holder} holds shared ${holds}, and context; it is not the full scope of the work. The first time you work in an attached folder in a session, read its own instructions (CLAUDE.md or AGENTS.md at its root) and follow them there. Once read, they hold for the rest of the session; do not re-read them before each task.`);
     for (const p of folderPaths) lines.push(`- ${p}`);
+  }
+  if (workdir || folderPaths.length) {
+    lines.push('', 'If this session started in a git worktree of a directory named above, work in that worktree instead; only the notes are read and written at the paths given here.');
   }
   return lines.join('\n') + '\n';
 }
@@ -142,14 +154,16 @@ function notesPath(project, name) {
 }
 
 /** The one block Switchboard owns: title, folder, rules, attached folders. */
-function managedBlock(name, root, folderPaths = [], notesDir = null) {
+function managedBlock(name, root, folderPaths = [], notesDir = null, workdir = null) {
+  const others = workdir ? folderPaths.filter(p => !projectNotes.samePath(p, workdir)) : folderPaths;
+  const where = workdir ? `Working directory: ${workdir}\nNotes folder: ${root}` : `Project folder: ${root}`;
   return `${MANAGED_START}
 ${MANAGED_NOTE}
 # ${name}
-Project folder: ${root}
+${where}
 
-${projectInstructions.briefRules({ root, notesDir })}
-${foldersSection(folderPaths, notesDir)}${MANAGED_END}
+${projectInstructions.briefRules({ root, notesDir, workdir })}
+${foldersSection(others, notesDir, workdir)}${MANAGED_END}
 `;
 }
 
@@ -157,8 +171,8 @@ ${foldersSection(folderPaths, notesDir)}${MANAGED_END}
  * A new brief: the managed block, then whatever the template adds below it as
  * the user's own text. Without a template the managed block is the whole file.
  */
-function defaultBrief(name, root, folderPaths = [], header = null, notesDir = null) {
-  const block = managedBlock(name, root, folderPaths, notesDir);
+function defaultBrief(name, root, folderPaths = [], header = null, notesDir = null, workdir = null) {
+  const block = managedBlock(name, root, folderPaths, notesDir, workdir);
   return header ? `${block}\n${header}` : block;
 }
 
@@ -169,8 +183,8 @@ function writeIfMissing(filePath, content) {
 }
 
 /** Only the brief is written up front; plan, tracker, todos and memory are the agent's to create. */
-function writeProjectFiles(root, name, folderPaths, header = null, notesDir = null) {
-  const brief = defaultBrief(name, root, folderPaths, header, notesDir);
+function writeProjectFiles(root, name, folderPaths, header = null, notesDir = null, workdir = null) {
+  const brief = defaultBrief(name, root, folderPaths, header, notesDir, workdir);
   for (const file of BRIEF_FILES) writeIfMissing(path.join(root, file), brief);
 }
 
@@ -574,7 +588,7 @@ async function syncProjectBrief(projectId) {
   const project = db.getProject(projectId);
   if (!project) return [];
   const folders = db.listProjectFolders(projectId);
-  const block = managedBlock(project.name, project.root, folders.map(f => f.path), project.notesDir);
+  const block = managedBlock(project.name, project.root, folders.map(f => f.path), project.notesDir, workingDirectory(project, folders));
   const failed = [];
   for (const file of BRIEF_FILES) {
     try { syncBriefFile(path.join(project.root, file), block); } catch (err) {
@@ -624,6 +638,71 @@ async function saveBrief(projectId, content) {
   return { ok: true, content: saved };
 }
 
+// --- Working directory ---
+// The project's defaultCwd, when it is in an attached folder: the base the work
+// happens in, the project folder holding the notes.
+
+/** Whether cwd is one of these folders or inside one. */
+function inFolders(cwd, folders) {
+  const real = realOrResolved(cwd);
+  return folders.some(f => isInside(real, realOrResolved(f.path)));
+}
+
+function workingDirectory(project, folders) {
+  return project.defaultCwd && inFolders(project.defaultCwd, folders) ? project.defaultCwd : null;
+}
+
+/**
+ * Why a folder cannot leave the project, or null: it holds the working
+ * directory and no other attached folder does. removesCheckout: the files are
+ * being deleted, so another folder covering them does not help.
+ */
+function workdirDetachError(projectId, folderPath, { removesCheckout = false, alsoLeaving = [] } = {}) {
+  const cwd = db.getProject(projectId)?.defaultCwd;
+  if (!cwd || !inFolders(cwd, [{ path: folderPath }])) return null;
+  const rest = db.listProjectFolders(projectId).filter(f => f.path !== folderPath && !alsoLeaving.includes(f.path));
+  if (!removesCheckout && inFolders(cwd, rest)) return null;
+  return `${folderPath} holds the working directory of this project, so it cannot be detached or removed. Choose another working directory, or the project folder, first.`;
+}
+
+/** Why one of these folders could not be detached if all of them went, or null. */
+function detachRefusal(projectId, folderPaths) {
+  for (const folderPath of folderPaths) {
+    const notesError = notesDetachError(projectId, folderPath);
+    if (notesError) return { error: notesError };
+    const error = workdirDetachError(projectId, folderPath, { alsoLeaving: folderPaths });
+    if (error) return { error, code: 'WORKDIR' };
+  }
+  return null;
+}
+
+/**
+ * Record what the working directory rule says now. Called before anything that
+ * changes the rule, so those sessions stay where they are, and after it when
+ * the change can free sessions for a project.
+ */
+function recordWorkdirSessions() {
+  return fileSessions(db);
+}
+
+/**
+ * Filing follows the cache write and can fail on its own, so the whole cache is
+ * offered once more after the initial indexing.
+ */
+function catchUpWorkdirSessions() {
+  try {
+    if (recordWorkdirSessions()) notifyRendererProjectsChanged();
+  } catch (err) {
+    log.error('[projects] could not file cached sessions', err?.message || String(err));
+  }
+}
+
+/** Every session the Sessions tab can show, archived included, raw terminals not. */
+function cachedSessions() {
+  return (buildProjectsFromCache(true) || []).flatMap(folder => folder.sessions || [])
+    .filter(session => session.type !== 'terminal');
+}
+
 // --- Validation helpers ---
 
 function isDirectory(p) {
@@ -642,28 +721,6 @@ function normalizeFolderSpec(spec) {
     ? spec.copyEnv.filter(name => typeof name === 'string')
     : [];
   return { path: path.resolve(folderPath), mode, branch: typeof spec.branch === 'string' ? spec.branch.trim() : '', copyEnv };
-}
-
-// realpath of the longest existing ancestor, with the rest joined back on.
-// A session cwd may be a directory that no longer exists (a removed worktree),
-// and on macOS /var is a symlink to /private/var, so comparing a resolved
-// path against a realpath'd root would miss.
-function realOrResolved(p) {
-  const resolved = path.resolve(p);
-  let current = resolved;
-  const tail = [];
-  for (;;) {
-    try { return path.join(fs.realpathSync(current), ...tail); } catch {}
-    const parent = path.dirname(current);
-    if (parent === current) return resolved;
-    tail.unshift(path.basename(current));
-    current = parent;
-  }
-}
-
-function isInside(child, parent) {
-  if (child === parent) return true;
-  return child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
 }
 
 // --- Tree node shape handed to the renderer ---
@@ -701,6 +758,7 @@ function projectNode(row, folderRows = [], trackRows = [], scheduleRows = []) {
     sharedBranch: row.sharedBranch === undefined ? true : !!row.sharedBranch,
     branchName: row.branchName || null,
     defaultCwd: row.defaultCwd || null,
+    workdirSince: row.workdirSince || null,
     notesDir: row.notesDir || null,
     notesError: projectNotes.notesError(row, folderRows),
     // Only a folder that is gone can be replaced by the one it moved to.
@@ -791,7 +849,8 @@ function isMissing(p) {
  * project folder). Read only. projectId, when given, is the project that is
  * changing; without it this is the preview of a new project.
  * { ok, notesDir, files: [{ name, state: 'kept'|'created'|'later' }], hasNotes,
- *   reference } where reference is referencePreview's answer (null at the root).
+ *   reference, usedBy } where reference is referencePreview's answer (null at the
+ * root) and usedBy lists the other projects keeping their notes there.
  */
 async function notesFolderPreview({ folder, projectId } = {}) {
   const fail = (error, code) => ({ ok: false, error, ...(code ? { code } : {}) });
@@ -822,7 +881,16 @@ async function notesFolderPreview({ folder, projectId } = {}) {
   const reference = carrier
     ? projectReference.referencePreview({ notesDir }, [{ path: carrier }], { instructionsPlanned: true })
     : null;
-  return { ok: true, notesDir, files, hasNotes, reference };
+  return { ok: true, notesDir, files, hasNotes, reference, usedBy: notesDirUsers(notesDir, projectId) };
+}
+
+/** The other projects, whatever their status, whose notesDir is this folder. */
+function notesDirUsers(notesDir, projectId) {
+  if (!notesDir) return [];
+  const real = realOrResolved(notesDir);
+  return db.listProjects()
+    .filter(p => p.id !== projectId && p.notesDir && projectNotes.samePath(realOrResolved(p.notesDir), real))
+    .map(p => ({ id: p.id, name: p.name, status: p.status || 'active' }));
 }
 
 /**
@@ -919,6 +987,12 @@ async function createProject(spec) {
     if (folders.some(f => f.path === normalized.path)) continue;
     folders.push(normalized);
   }
+  let base = null;
+  if (spec.workingDirectory) {
+    const wanted = typeof spec.workingDirectory === 'string' ? path.resolve(spec.workingDirectory.trim()) : '';
+    base = folders.find(f => f.path === wanted) || null;
+    if (!base) return { error: 'The working directory must be one of the project folders' };
+  }
   const branchName = typeof spec.branchName === 'string' && spec.branchName.trim() ? spec.branchName.trim() : null;
   if (branchName && !BRANCH_NAME_RE.test(branchName)) return { error: `Invalid branch name: ${branchName}` };
   let template = null;
@@ -947,7 +1021,8 @@ async function createProject(spec) {
   try {
     fs.mkdirSync(root, { recursive: true });
     const header = template ? applyTemplate(template, root, { name, slug, root }) : null;
-    writeProjectFiles(root, name, inPlace.map(f => f.path), header, notesDir);
+    const workdir = base?.mode === 'in-place' ? base.path : null;
+    writeProjectFiles(root, name, inPlace.map(f => f.path), header, notesDir, workdir);
   } catch (err) {
     return { error: `Could not create ${root}: ${err.message}` };
   }
@@ -961,8 +1036,12 @@ async function createProject(spec) {
     notesDir,
     created: now, modified: now,
   };
+  // A second project on a directory makes it ambiguous from now on.
+  recordWorkdirSessions();
   db.insertProject(row);
   inPlace.forEach((f, i) => db.upsertProjectFolder({ projectId: row.id, path: f.path, mode: 'in-place', sortOrder: i }));
+  const setBase = (cwd) => db.updateProject(row.id, { defaultCwd: cwd, workdirSince: new Date().toISOString() });
+  if (base?.mode === 'in-place') setBase(base.path);
   // A template's tracks start in the project folder and inherit the default CLI
   // unless the template names one.
   if (template) {
@@ -981,6 +1060,10 @@ async function createProject(spec) {
   for (const f of folders.filter(f => f.mode === 'worktree')) {
     const result = await attachWorktree(db.getProject(row.id), { path: f.path, branch: f.branch, copyEnv: f.copyEnv }, { notify: false });
     if (result.error) errors.push(`${f.path}: ${result.error}`);
+    else if (f === base) {
+      setBase(result.folder.path);
+      await syncProjectBrief(row.id);
+    }
   }
 
   log.info?.(`[projects] created "${name}" at ${root}`);
@@ -1022,9 +1105,19 @@ function updateProject(id, patch) {
   }
   if (!Object.keys(clean).length) return { ok: true, project: loadProjectNode(id) };
   clean.modified = new Date().toISOString();
+  const cwdChanged = 'defaultCwd' in clean && !(clean.defaultCwd && row.defaultCwd
+    ? projectNotes.samePath(clean.defaultCwd, row.defaultCwd)
+    : clean.defaultCwd === (row.defaultCwd || null));
+  const ruleChanges = cwdChanged || ('status' in clean && clean.status !== row.status);
+  if (ruleChanges) recordWorkdirSessions();
+  if (cwdChanged) {
+    const attached = clean.defaultCwd && inFolders(clean.defaultCwd, db.listProjectFolders(id));
+    clean.workdirSince = attached ? clean.modified : null;
+  }
   db.updateProject(id, clean);
-  // The brief's title comes from the project name, so a rename rewrites it.
-  if (clean.name) syncProjectBrief(id).catch(err => log.error?.('[projects] could not retitle the brief', err));
+  if (ruleChanges) recordWorkdirSessions();
+  // The brief names the project and its working directory.
+  if (clean.name || cwdChanged) syncProjectBrief(id).catch(err => log.error?.('[projects] could not update the brief', err));
   notifyRendererProjectsChanged();
   return { ok: true, project: loadProjectNode(id) };
 }
@@ -1050,7 +1143,9 @@ function normalizeSnooze(row, value, status) {
 function deleteProject(id) {
   const row = db.getProject(id);
   if (!row) return { error: 'Project not found' };
+  recordWorkdirSessions();
   db.deleteProject(id);
+  recordWorkdirSessions();
   log.info?.(`[projects] removed "${row.name}" (folder kept at ${row.root})`);
   refreshPlanWatchers();
   notifyRendererProjectsChanged();
@@ -1234,6 +1329,10 @@ async function detachFolder(id, folderPath, opts = {}) {
   const folder = db.listProjectFolders(id).find(f => f.path === folderPath) || null;
   const notesError = notesDetachError(id, folderPath, { removesCheckout: folder?.mode === 'worktree' && !!opts.removeWorktree });
   if (notesError) return { error: notesError };
+  const removesCheckout = folder?.mode === 'worktree' && !!opts.removeWorktree;
+  const workdirError = folder ? workdirDetachError(id, folderPath, { removesCheckout }) : null;
+  if (workdirError) return { error: workdirError, code: 'WORKDIR' };
+  recordWorkdirSessions();
   let worktreeRemoved = false;
   if (folder?.mode === 'worktree') {
     if (opts.removeWorktree && fs.existsSync(folder.path)) {
@@ -1248,10 +1347,13 @@ async function detachFolder(id, folderPath, opts = {}) {
   db.deleteProjectFolder(id, folderPath);
   // A default or track cwd that pointed into the detached folder falls back
   // to the project folder rather than a place the project no longer works in.
-  // Read again: removing a worktree waited, and the default may have changed.
+  // Read again: removing a worktree waited, and the working directory may have
+  // been moved into it meanwhile.
   const defaultCwd = db.getProject(id)?.defaultCwd;
-  if (defaultCwd && isInside(realOrResolved(defaultCwd), realOrResolved(folderPath))) {
-    db.updateProject(id, { defaultCwd: null });
+  if (defaultCwd && inFolders(defaultCwd, [{ path: folderPath }])
+      && (worktreeRemoved || !inFolders(defaultCwd, db.listProjectFolders(id)))) {
+    db.updateProject(id, { defaultCwd: null, workdirSince: null });
+    recordWorkdirSessions();
   }
   for (const track of db.listTracks(id)) {
     if (track.cwd && isInside(realOrResolved(track.cwd), realOrResolved(folderPath))) db.updateTrack(track.id, { cwd: null });
@@ -1347,7 +1449,9 @@ async function moveFolderPath(projectId, fromPath, toPath) {
   const from = path.resolve(String(fromPath || ''));
   const to = path.resolve(String(toPath || ''));
   if (from === to) return { ok: true, moved: false, project: loadProjectNode(projectId) };
+  recordWorkdirSessions();
   const moved = moveFolderRows(projectId, from, to);
+  recordWorkdirSessions();
   if (moved.folder || moved.notesDir) await syncProjectBrief(projectId);
   if (moved.notesDir) refreshPlanWatchers();
   notifyRendererProjectsChanged();
@@ -1366,22 +1470,36 @@ async function moveFolderPath(projectId, fromPath, toPath) {
  * directories when CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD is set, so a
  * session started in a repo still gets the brief and a session started in the
  * project folder sees each repo's instructions.
+ *
+ * One exception: a session working in a worktree is not given the other
+ * checkouts of that repository, or the agent could edit the wrong one. It
+ * still gets the notes folder when that lives in one of them. newWorktree: the
+ * CLI is about to be asked for a worktree of the cwd's repository.
  */
-function launchContext(projectId, cwd) {
+function launchContext(projectId, cwd, { newWorktree = false } = {}) {
   const project = db.getProject(projectId);
   if (!project) return null;
   const real = realOrResolved(cwd || project.root);
   const folders = db.listProjectFolders(projectId);
   const candidates = [project.root, ...folders.map(f => f.path)];
+  // Starting inside a project worktree: the caller must not ask the CLI for
+  // another worktree on top of it.
+  const worktree = folders.some(f => f.mode === 'worktree' && isInside(real, realOrResolved(f.path)));
+  const leavesCwd = newWorktree && !worktree;
+  const elsewhere = otherCheckoutTest(real, { newWorktree: leavesCwd });
   const addDirs = [];
   for (const p of candidates) {
     const realP = realOrResolved(p);
     if (realP === real || isInside(realP, real)) continue;
+    if (p !== project.root && elsewhere(p)) continue;
     if (!addDirs.includes(p)) addDirs.push(p);
   }
-  // Starting inside a project worktree: the caller must not ask the CLI for
-  // another worktree on top of it.
-  const worktree = folders.some(f => f.mode === 'worktree' && isInside(real, realOrResolved(f.path)));
+  // Attached folders only: a repository that left the project is not handed back.
+  const notes = project.notesDir;
+  if (notes && elsewhere(notes) && isDirectory(notes) && inFolders(notes, folders)
+      && !addDirs.some(p => isInside(realOrResolved(notes), realOrResolved(p)))) {
+    addDirs.push(notes);
+  }
   return {
     addDirs,
     env: addDirs.length ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {},
@@ -1819,7 +1937,7 @@ function importLegacySchedules(scanned) {
 function assignSession(sessionId, projectId, trackId) {
   if (!sessionId) return { error: 'Session id is required' };
   if (!projectId) {
-    db.setSessionAssignment(sessionId, null, null);
+    db.setSessionAssignment(sessionId, null, null, { exclude: true });
     notifyRendererProjectsChanged();
     return { ok: true };
   }
@@ -1849,6 +1967,84 @@ function recordLaunchAssignment(sessionId, options) {
   }
   db.setSessionAssignment(sessionId, projectId, trackId);
   return { projectId, trackId };
+}
+
+const BULK_MAX = 10000;
+const SESSION_ID_MAX = 200;
+
+/**
+ * File several existing sessions into a project. One already filed, or unknown
+ * to the session index, is ignored. { ok, assigned, ignored }.
+ */
+function assignSessions(projectId, sessionIds) {
+  if (typeof projectId !== 'string' || !db.getProject(projectId)) return { error: 'Project not found' };
+  if (!Array.isArray(sessionIds) || sessionIds.length > BULK_MAX
+      || !sessionIds.every(id => typeof id === 'string' && id && id.length <= SESSION_ID_MAX)) {
+    return { error: 'A list of session ids is required' };
+  }
+  const unique = [...new Set(sessionIds)];
+  // A session under another project's folder belongs to it without being filed.
+  const resolve = createResolver(db.listProjects(), { workdir: false });
+  const free = unique.filter(id => {
+    const session = db.getCachedSession(id);
+    if (!session) return false;
+    const found = resolve({ projectPath: session.projectPath });
+    return !found || found.projectId === projectId;
+  });
+  const assigned = db.assignFreeSessions(projectId, free);
+  if (assigned) notifyRendererProjectsChanged();
+  return { ok: true, assigned, ignored: unique.length - assigned };
+}
+
+/**
+ * The existing sessions of a directory, whatever their date, that a project
+ * based there could take. Those filed in a project (or under its folder) are
+ * only counted. { ok, sessionIds, assignedElsewhere }. Read only.
+ */
+function sessionCandidates(folderPath) {
+  if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath) || !isDirectory(folderPath)) {
+    return { error: 'Folder must be an existing directory' };
+  }
+  const base = realOrResolved(folderPath);
+  const resolve = createResolver(db.listProjects(), { workdir: false });
+  const sessionIds = [];
+  let assignedElsewhere = 0;
+  for (const session of cachedSessions()) {
+    if (!session.projectPath || !directoryMatch(realOrResolved(session.projectPath), base)) continue;
+    // A removal does not hide a session from this explicit offer.
+    if (resolve({ ...session, projectExcluded: false })) assignedElsewhere++;
+    else sessionIds.push(session.sessionId);
+  }
+  return { ok: true, sessionIds, assignedElsewhere };
+}
+
+/**
+ * The project whose context a session is launched with, or null. A match through
+ * a working directory is recorded at once. A fork is a new session, dated by
+ * its own creation; it inherits its source's removal.
+ */
+function launchProjectId(sessionId, cwd, { isNew = false, forkFrom = null } = {}) {
+  const meta = db.getMeta(sessionId);
+  if (forkFrom && !meta?.projectId && db.getMeta(forkFrom)?.projectExcluded) {
+    db.copySessionAssignment(forkFrom, sessionId);
+    return null;
+  }
+  const rows = db.listProjects();
+  const filed = createResolver(rows, { workdir: false })({
+    projectId: meta?.projectId,
+    projectExcluded: meta?.projectExcluded,
+    projectPath: cwd,
+  });
+  if (filed) return filed.projectId;
+  if (meta?.projectExcluded) return null;
+  const cached = db.getCachedSession(sessionId);
+  const projectId = createWorkdirMatcher(rows)?.({
+    ...(cached || { created: isNew ? new Date().toISOString() : null }),
+    projectPath: cwd,
+  });
+  if (!projectId) return null;
+  db.assignFreeSessions(projectId, [sessionId], { keepExcluded: true });
+  return projectId;
 }
 
 // --- The tree ---
@@ -1885,27 +2081,14 @@ function buildProjectTree(showArchived) {
       scheduleRows.filter(t => t.projectId === row.id)
     ));
   }
-  const rootsById = new Map(projectRows.map(r => [r.id, realOrResolved(r.root)]));
-  const cwdCache = new Map();
-  const projectIdForCwd = (cwd) => {
-    if (!cwd) return null;
-    if (cwdCache.has(cwd)) return cwdCache.get(cwd);
-    const real = realOrResolved(cwd);
-    let found = null;
-    for (const [id, root] of rootsById) {
-      if (isInside(real, root)) { found = id; break; }
-    }
-    cwdCache.set(cwd, found);
-    return found;
-  };
+  const resolve = createResolver(projectRows, { workdir: false });
 
   const folders = buildProjectsFromCache(showArchived) || [];
   for (const folder of folders) {
     for (const session of folder.sessions || []) {
-      let pid = session.projectId && byId.has(session.projectId) ? session.projectId : null;
-      if (!pid) pid = projectIdForCwd(session.projectPath);
-      if (!pid) continue;
-      const node = byId.get(pid);
+      const found = resolve(session);
+      if (!found) continue;
+      const node = byId.get(found.projectId);
       const track = session.trackId ? node.tracks.find(t => t.id === session.trackId) : null;
       (track ? track.sessions : node.sessions).push(session);
     }
@@ -2307,7 +2490,8 @@ module.exports = {
   projectGitGraph, projectGitGraphCommitDetail, projectGitGraphCompareDetail,
   projectGitGraphFileAtRevision, projectGitGraphFileDiffBetween,
   syncProjectBrief, syncAllProjectBriefs, saveBrief, createProjectFile, addProjectFiles, listAddedFiles, listRecentProjectFiles,
-  launchContext, mergeAddDirs, worktreeParentFor,
+  launchContext, launchProjectId, mergeAddDirs, worktreeParentFor, detachRefusal,
+  workdirDetachError, recordWorkdirSessions, catchUpWorkdirSessions, assignSessions, sessionCandidates,
   PROJECT_FILES, ADDED_FILES_DIR, notesPath, readNote, saveNote, notesDetachError,
   readProjectPlan, setPlanItem, appendPlanItem, recordPlanLink, adoptPlan,
   initPlanWatch, refreshPlanWatchers, stopPlanWatchers,

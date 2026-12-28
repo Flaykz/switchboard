@@ -3,6 +3,7 @@ const fs = require('fs');
 const { Worker } = require('worker_threads');
 const { getFolderIndexMtimeMs } = require('./folder-index-state');
 const { encodeProjectPath } = require('./encode-project-path');
+const { fileSessions } = require('./project-membership');
 const { getHarness, DEFAULT_HARNESS, harnessForFolder, availableHarnesses } = require('./harnesses');
 
 const claude = getHarness(DEFAULT_HARNESS);
@@ -33,10 +34,17 @@ let setFolderMeta, getAllFolderMeta, getAllMeta, getAllCached, getSetting, setSe
 let updateCachedAiTitle, updateSearchTitle;
 let indexer = null;
 let withImmediateTransaction = null;
+let fileIndexed = () => {};
 
 function init(ctx) {
   indexer = ctx.indexer || null;
   withImmediateTransaction = ctx.db.withImmediateTransaction || null;
+  // Every freshly indexed session is offered to the working directories.
+  fileIndexed = ctx.db.listProjects ? (sessions) => {
+    try { fileSessions(ctx.db, sessions); } catch (err) {
+      console.error('[projects] could not file indexed sessions', err);
+    }
+  } : () => {};
   PROJECTS_DIR = ctx.PROJECTS_DIR;
   activeSessions = ctx.activeSessions;
   getMainWindow = ctx.getMainWindow;
@@ -302,9 +310,12 @@ function applyFolderRefresh(plan, sessions, finalize = true) {
   // worker stopped between the two writes could leave an apparently current
   // transcript permanently absent from search on the next pass.
   if (withImmediateTransaction) {
-    return withImmediateTransaction(() => applyFolderRefreshImpl(plan, sessions, finalize));
+    withImmediateTransaction(() => applyFolderRefreshImpl(plan, sessions, finalize));
+  } else {
+    applyFolderRefreshImpl(plan, sessions, finalize);
   }
-  return applyFolderRefreshImpl(plan, sessions, finalize);
+  // Once committed: filing reads files, which must not happen under the lock.
+  if (sessions.length > 0) fileIndexed(sessions);
 }
 
 function applyFolderRefreshImpl(plan, sessions, finalize) {
@@ -525,6 +536,7 @@ function buildProjectsFromCache(showArchived) {
       // session was never filed; the tree builder then falls back to cwd.
       projectId: meta?.projectId || null,
       trackId: meta?.trackId || null,
+      projectExcluded: !!meta?.projectExcluded,
       formerTrackName: meta?.formerTrackName || null,
       // Started by a schedule (projects.js recordScheduleRun): the row shows a
       // clock chip with the schedule's name and the time it fired.
@@ -675,6 +687,7 @@ function populateCacheViaWorker() {
       if (sessions.length > 0) {
         sessionCount += sessions.length;
         upsertCachedSessions(sessions);
+        fileIndexed(sessions);
         for (const s of sessions) {
           // Only JSONL custom-title (genuine user title) promotes to the DB name column.
           // AI titles must not — see refreshFolder for the rationale.
