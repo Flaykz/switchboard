@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const net = require('net');
+const { once } = require('events');
 
 const IDE_DIR = path.join(os.homedir(), '.claude', 'ide');
 
@@ -324,6 +325,9 @@ async function startMcpServer(sessionId, workspaceFolders, mainWindow, log) {
     },
   });
 
+  // Closing a server that is not listening yet would not stop it from starting.
+  await once(wss, 'listening');
+
   const lockFilePath = path.join(IDE_DIR, `${port}.lock`);
   const lockData = JSON.stringify({
     pid: process.pid,
@@ -334,7 +338,13 @@ async function startMcpServer(sessionId, workspaceFolders, mainWindow, log) {
     authToken,
   });
   // Create lockfile only readable by user (it contains the MCP auth token)
-  fs.writeFileSync(lockFilePath, lockData, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.writeFileSync(lockFilePath, lockData, { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    wss.close();
+    fs.rmSync(lockFilePath, { force: true });
+    throw err;
+  }
 
   const entry = {
     sessionId,

@@ -34,7 +34,7 @@ const { shouldStartFresh, shouldBlockArchivedSession } = require('./session-laun
 const { createTerminalActivity } = require('./terminal-activity');
 
 // Shell profiles → shell-profiles.js
-const { discoverShellProfiles, getShellProfiles, resolveShell, isWindows, isWslShell, windowsToWslPath, shellArgs, quoteArgvForShell } = require('./shell-profiles');
+const { discoverShellProfiles, getShellProfiles, resolveShell, isWindows, isWslShell, windowsToWslPath, shellArgs, cliCommand, prefixError, commandLengthError } = require('./shell-profiles');
 const { scanSchedules } = require('./schedule-runner');
 const { encodeProjectPath } = require('./encode-project-path');
 const { resolveEffectiveSettings } = require('./resolve-effective-settings');
@@ -1437,14 +1437,14 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         env: terminalEnv,
       });
     } else {
-      // Argv is built by the harness and quoted here, so a value can never be
+      // Argv is built by the harness and quoted by cliCommand below, so a value can never be
       // spliced into the command line as shell syntax.
       const cliArgs = harness.buildLaunchArgs({
         sessionId, isNew: startFresh, options: sessionOptions,
       });
 
-      let claudeCmd = harness.binary;
-      if (cliArgs.length) claudeCmd += ' ' + quoteArgvForShell(shell, cliArgs);
+      let prefix = '';
+      let suffix = '';
 
       // customArgs is raw shell too, like preLaunchCmd below: the user's shell
       // does the quoting, e.g. --settings '{"outputStyle": "Learning"}'
@@ -1453,7 +1453,7 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         if (/[\r\n]/.test(custom)) {
           return { ok: false, error: 'customArgs must not contain newlines' };
         }
-        claudeCmd += ' ' + custom;
+        suffix = custom;
       }
 
       // preLaunchCmd is raw shell by design (e.g. "aws-vault exec profile --") — block newlines only
@@ -1462,7 +1462,9 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
         if (/[\r\n]/.test(pre)) {
           return { ok: false, error: 'preLaunchCmd must not contain newlines' };
         }
-        claudeCmd = pre + ' ' + claudeCmd;
+        const preError = prefixError(shell, pre);
+        if (preError) return { ok: false, error: preError };
+        prefix = pre;
       }
 
       // Start MCP server for this session so Claude CLI sends diffs/file opens to Switchboard
@@ -1470,10 +1472,17 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
       if (isClaudeSession && sessionOptions?.mcpEmulation !== false) {
         try {
           mcpServer = await startMcpServer(sessionId, [projectPath], mainWindow, log);
-          claudeCmd += ' --ide';
+          suffix += ' --ide';
         } catch (err) {
           log.error(`[mcp] Failed to start MCP server for ${sessionId}: ${err.message}`);
         }
+      }
+
+      const claudeCmd = cliCommand(shell, harness.binary, cliArgs, { prefix, suffix: suffix.trimStart() });
+      const lengthError = commandLengthError(shell, claudeCmd);
+      if (lengthError) {
+        if (mcpServer) shutdownMcpServer(sessionId);
+        return { ok: false, error: lengthError };
       }
 
       const ptyEnv = {
@@ -1502,6 +1511,7 @@ ipcMain.handle('open-terminal', async (_event, sessionId, projectPath, isNew, se
 
     }
   } catch (err) {
+    if (mcpServer) shutdownMcpServer(sessionId);
     return { ok: false, error: `Error spawning PTY: ${err.message}` };
   }
 

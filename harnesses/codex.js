@@ -15,6 +15,7 @@ const os = require('os');
 const path = require('path');
 const { scanLines } = require('../jsonl-scan');
 const { hasWindowsSandbox } = require('./codex-windows-sandbox');
+const { positionalPrompt } = require('./positional-prompt');
 
 const id = 'codex';
 const label = 'Codex';
@@ -676,7 +677,7 @@ function buildLaunchArgs({ sessionId, isNew, options },
   // A first prompt, as codex's positional argument. Fresh sessions only; a
   // resume or fork already has a conversation.
   if (isNew && !options?.forkFrom && options?.initialPrompt) {
-    args.push(String(options.initialPrompt));
+    args.push(positionalPrompt(options.initialPrompt));
   }
 
   return args;

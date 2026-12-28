@@ -778,3 +778,10 @@ test('initialPrompt is the last positional argument for a fresh session only', (
   const forked = H.buildLaunchArgs({ sessionId: 'new', isNew: true, options: { forkFrom: 'src', initialPrompt: 'x' } });
   assert.ok(!forked.includes('x'), 'a fork carries its parent prompt');
 });
+
+test('a first prompt is never read as an option or a subcommand', () => {
+  const last = initialPrompt => codex.buildLaunchArgs({ sessionId: 'abc', isNew: true, options: { initialPrompt } }).at(-1);
+  for (const prompt of ['- fix the login', '--help', '--', 'update', 'mcp-server']) assert.equal(last(prompt), ' ' + prompt);
+  for (const prompt of ['Fix the login', '/review', 'fix -x', ' -x']) assert.equal(last(prompt), prompt);
+  assert.equal(last('\0--help'), ' --help');
+});
