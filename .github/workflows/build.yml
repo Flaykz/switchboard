@@ -38,6 +38,9 @@ jobs:
             platform: linux
             arch: arm64
 
+    # The fork has no Apple signing secrets, so the macOS build fails on a tag.
+    # It must not block the Windows and Linux release.
+    continue-on-error: ${{ matrix.platform == 'mac' && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ${{ matrix.os }}
 
     steps:

@@ -12,10 +12,10 @@ Run `git status --porcelain` and `git diff --stat HEAD`.
 ## Step 2 — Prepare the release (no stops)
 
 1. Find the most recent version tag with `git describe --tags --abbrev=0` and collect all commits between it and HEAD using `git log {prev_tag}..HEAD --format="%B---"`
-2. Bump the version with `npm version patch --no-git-tag-version`
+2. Bump the version with `npm version patch --no-git-tag-version`. The fork's versions start at 1.1.0, above its old v1.0.x tags and doctly's 0.0.x: never go below, or installed apps will not update. If v1.1.0 is not tagged yet, keep 1.1.0 and skip the bump.
 3. Commit the version bump with message: `v{version}: {short summary of changes}`
 4. Create a git tag `v{version}`
-5. Push commits and tag: `git push && git push --tags`
+5. Push commits and tag: `git push && git push origin v{version}` (never `--tags`: the clone also holds doctly's tags, and pushing more than three tags at once does not start the workflow)
 6. Wait for the GitHub Actions build to complete using `gh run watch` on the latest run
 7. Confirm the build produced a draft release (`gh release view v{version}`). **Do not publish it.**
 

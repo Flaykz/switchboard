@@ -4,11 +4,11 @@ Your command center for CLI coding sessions.
 
 Switchboard is a desktop app that puts every Claude Code and Codex session, across every project, in one window. Launch, resume, fork, and monitor sessions without juggling terminal tabs or digging through `~/.claude/projects` and `~/.codex/sessions` for that one conversation from last week.
 
-> This repository is [Flaykz/switchboard](https://github.com/Flaykz/switchboard), an unofficial fork of [doctly/switchboard](https://github.com/doctly/switchboard). Its main addition: a project can [keep its plan and todos in an attached repository](#keeping-the-plan-and-todos-in-a-repository), versioned with the code. It also quotes session prompts more safely, sanitizes rendered Markdown, and fixes tests and quoted hook commands on Windows. The releases linked here are doctly's and do not include these changes: [run the fork from source](#running-from-source).
+> This repository is [Flaykz/switchboard](https://github.com/Flaykz/switchboard), an unofficial fork of [doctly/switchboard](https://github.com/doctly/switchboard). Its main addition: a project can [keep its plan and todos in an attached repository](#keeping-the-plan-and-todos-in-a-repository), versioned with the code. It also quotes session prompts more safely, sanitizes rendered Markdown, and fixes tests and quoted hook commands on Windows. Until the fork publishes its first packaged release (1.1.0), [run it from source](#running-from-source).
 
 ![Switchboard](build/screenshot.png)
 
-**[Download the latest doctly release](https://github.com/doctly/switchboard/releases/latest)** · **[Join the Slack community](https://join.slack.com/t/doctly-ai/shared_invite/zt-4948uf70i-_WeI229ehttWfvjWvGxl3Q)**
+**[Fork releases](https://github.com/Flaykz/switchboard/releases)** · **[Join the Slack community](https://join.slack.com/t/doctly-ai/shared_invite/zt-4948uf70i-_WeI229ehttWfvjWvGxl3Q)**
 
 ## Contents
 
@@ -24,7 +24,7 @@ Switchboard is a desktop app that puts every Claude Code and Codex session, acro
 
 ## Install
 
-Grab the release for your platform from the [releases page](https://github.com/doctly/switchboard/releases/latest):
+Grab the release for your platform from the [fork's releases page](https://github.com/Flaykz/switchboard/releases). Releases before 1.1.0 have no packages.
 
 | Platform | Package |
 |---|---|
@@ -36,7 +36,7 @@ On Arch the package is named **`switchboard-doctly`**. The app is still called S
 
 Packaged builds check GitHub Releases for updates on launch and every 4 hours, download in the background, and show a toast when an update is ready. Restart to install immediately, or dismiss and it installs on next quit. To build from source instead, see [Development](#development).
 
-These packages come from doctly and do not include this fork's additions. A package you build from the fork still checks doctly's releases for updates, so a newer doctly release would replace it.
+Packages built from this fork follow the fork's releases, not doctly's. A Switchboard installed from doctly keeps following doctly: install a fork package once to switch. The fork has no Apple signing certificate, so its releases come without a macOS package: [run it from source](#running-from-source) there.
 
 ## Supported CLIs
 
@@ -360,9 +360,11 @@ The macOS build uses custom entitlements in `build/entitlements.mac.plist` to al
 Releases are driven by git tags. The GitHub Actions workflow builds for all platforms and publishes to GitHub Releases:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
+
+The workflow leaves the release as a draft. Installed apps see it only once it is published. Keep versions at 1.1.0 or above, so they stay ahead of the fork's old `v1.0.x` tags.
 
 To release locally instead, set `GH_TOKEN` to a GitHub personal access token with `repo` scope and run:
 
