@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 
 const codex = require('../harnesses/codex');
+const { hasWindowsSandbox } = require('../harnesses/codex-windows-sandbox');
 
 // A rollout in the shape codex actually writes. Both event families are present
 // because real transcripts carry both: `response_item` messages hold the text,
@@ -212,8 +213,10 @@ test('CODEX_HOME relocates the sessions root', () => {
 // here keeps these assertions exact about the part each test is describing.
 const FORCED_CONFIG = /^tui\.(notifications|notification_method|notification_condition|terminal_title)=/;
 
-function argsWithoutForcedConfig(over) {
-  const args = codex.buildLaunchArgs(over);
+// Platform and config are pinned so the result never depends on the machine
+// running the tests or on its ~/.codex.
+function argsWithoutForcedConfig(over, deps = { platform: 'linux' }) {
+  const args = codex.buildLaunchArgs(over, deps);
   const out = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '-c' && FORCED_CONFIG.test(args[i + 1] || '')) { i++; continue; }
@@ -272,27 +275,106 @@ test('skipping permissions replaces the sandbox and approval flags', () => {
 
 test('addDirs splits and trims the same way Claude does, when the sandbox can take them', () => {
   assert.deepEqual(
-    argsWithoutForcedConfig({ sessionId: ID, isNew: false, options: { codexSandbox: 'workspace-write', addDirs: ' /one , , /two ' } }),
-    ['resume', ID, '--sandbox', 'workspace-write', '--add-dir', '/one', '--add-dir', '/two']
+    argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { codexSandbox: 'workspace-write', addDirs: ' /one , , /two ' } }),
+    ['--sandbox', 'workspace-write', '--add-dir', '/one', '--add-dir', '/two']
   );
   assert.deepEqual(
-    argsWithoutForcedConfig({ sessionId: ID, isNew: false, options: { codexSandbox: 'danger-full-access', addDirs: '/one' } }),
-    ['resume', ID, '--sandbox', 'danger-full-access', '--add-dir', '/one']
+    argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { codexSandbox: 'danger-full-access', addDirs: '/one' } }),
+    ['--sandbox', 'danger-full-access', '--add-dir', '/one']
   );
 });
 
 test('addDirs are dropped when codex would refuse them', () => {
   // Codex exits with "effective permissions do not allow additional writable
   // roots" for --add-dir under read-only, which is also its default.
-  assert.deepEqual(argsWithoutForcedConfig({ sessionId: ID, isNew: false, options: { addDirs: '/one' } }), ['resume', ID]);
+  assert.deepEqual(argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { addDirs: '/one' } }), []);
   assert.deepEqual(
-    argsWithoutForcedConfig({ sessionId: ID, isNew: false, options: { codexSandbox: 'read-only', addDirs: '/one' } }),
-    ['resume', ID, '--sandbox', 'read-only']
+    argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { codexSandbox: 'read-only', addDirs: '/one' } }),
+    ['--sandbox', 'read-only']
   );
   assert.deepEqual(
-    argsWithoutForcedConfig({ sessionId: ID, isNew: false, options: { dangerouslySkipPermissions: true, addDirs: '/one' } }),
-    ['resume', ID, '--dangerously-bypass-approvals-and-sandbox']
+    argsWithoutForcedConfig({ sessionId: ID, isNew: true, options: { dangerouslySkipPermissions: true, addDirs: '/one' } }),
+    ['--dangerously-bypass-approvals-and-sandbox']
   );
+});
+
+const unreadConfig = () => assert.fail('the config must not be read');
+
+test('resume and fork never get --add-dir, in any mode or on any platform', () => {
+  // codex resume/fork refuse the flag since 0.178 (openai/codex#69148).
+  const modes = [{}, { codexSandbox: 'read-only' }, { codexSandbox: 'workspace-write' },
+    { codexSandbox: 'danger-full-access' }, { dangerouslySkipPermissions: true }];
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    for (const mode of modes) {
+      const options = { ...mode, addDirs: '/one' };
+      for (const launch of [
+        { sessionId: ID, isNew: false, options },
+        { sessionId: 'new', isNew: true, options: { ...options, forkFrom: ID } },
+      ]) {
+        const args = codex.buildLaunchArgs(launch, { platform, readConfig: unreadConfig });
+        assert.ok(!args.includes('--add-dir'), `${platform} ${JSON.stringify(launch.options)}`);
+      }
+    }
+  }
+});
+
+const newWorkspaceWrite = { sessionId: ID, isNew: true, options: { codexSandbox: 'workspace-write', addDirs: '/one' } };
+const addsDir = (launch, platform, readConfig) =>
+  codex.buildLaunchArgs(launch, { platform, readConfig }).includes('--add-dir');
+
+test('on Windows, workspace-write gets --add-dir only with a configured sandbox', () => {
+  const on = config => addsDir(newWorkspaceWrite, 'win32', () => config);
+  for (const config of [
+    '[windows]\nsandbox = "elevated"\n',
+    'model = "x"\r\n\r\n[windows] # why\r\nsandbox = \'unelevated\' # note\r\n',
+    'windows.sandbox = "elevated"\n[tui]\nnotifications = true\n',
+    '[features]\nexperimental_windows_sandbox = true\n',
+    '[features]\nelevated_windows_sandbox=true\n',
+    'features.enable_experimental_windows_sandbox = true\n',
+    'note = """\n[other]\n"""\nargs = [\n  "#",\n  "]",\n]\nwindows.sandbox = "elevated"\n',
+  ]) assert.equal(on(config), true, config);
+  for (const config of [
+    '',
+    'model = "x"\n',
+    '[windows]\n# sandbox = "elevated"\n',
+    '# [windows]\nsandbox = "elevated"\n',
+    '[windows]\nsandbox = "off"\n',
+    '[windows]\nsandbox = true\n',
+    '[profiles.work.windows]\nsandbox = "elevated"\n',
+    '[[windows]]\nsandbox = "elevated"\n',
+    '[features]\nexperimental_windows_sandbox = false\n',
+    'experimental_windows_sandbox = true\n',
+    'note = """\n[windows]\nsandbox = "elevated"\n"""\n',
+    '[windows]\nsandbox = "elevated"\nbroken = "\n',
+    '[windows]\nsandbox = "elevated"\nlist = [\n',
+  ]) assert.equal(on(config), false, config);
+});
+
+test('a missing or unreadable config drops --add-dir without failing the launch', () => {
+  assert.equal(addsDir(newWorkspaceWrite, 'win32', () => { throw Object.assign(new Error('nope'), { code: 'ENOENT' }); }), false);
+  assert.equal(hasWindowsSandbox(undefined), false);
+});
+
+test('the default config reader looks in CODEX_HOME', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  try {
+    assert.equal(addsDir(newWorkspaceWrite, 'win32'), false);
+    fs.writeFileSync(path.join(home, 'config.toml'), '[windows]\nsandbox = "elevated"\n');
+    assert.equal(addsDir(newWorkspaceWrite, 'win32'), true);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('outside Windows, and under danger-full-access, the config is not consulted', () => {
+  for (const platform of ['linux', 'darwin']) {
+    assert.equal(addsDir(newWorkspaceWrite, platform, unreadConfig), true, platform);
+  }
+  const danger = { sessionId: ID, isNew: true, options: { codexSandbox: 'danger-full-access', addDirs: '/one' } };
+  assert.equal(addsDir(danger, 'win32', unreadConfig), true);
 });
 
 test('every flag codex is launched with is one the CLI declares', () => {

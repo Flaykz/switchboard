@@ -189,7 +189,7 @@ Sessions start in the project folder by default. A project or a track can choose
 The two CLIs handle this differently:
 
 - **Claude** loads the `CLAUDE.md` from each of those directories.
-- **Codex** only reads `AGENTS.md` from the folder it starts in, so a Codex session that starts in an attached folder does not see the project brief. Codex also refuses extra directories unless its sandbox is `workspace-write` or `danger-full-access`, so Switchboard's global default for Codex is `workspace-write`. Choose "Default" in Settings to hand the choice back to Codex's own config. Under `read-only` the extra directories are left off, since read-only can read every path anyway.
+- **Codex** only reads `AGENTS.md` from the folder it starts in, so a Codex session that starts in an attached folder does not see the project brief. Codex also refuses extra directories unless its sandbox is `workspace-write` or `danger-full-access`, so Switchboard's global default for Codex is `workspace-write`. Choose "Default" in Settings to hand the choice back to Codex's own config. Under `read-only` the extra directories are left off, since read-only can read every path anyway. `codex resume` and `codex fork` refuse them too ([openai/codex#69148](https://github.com/openai/codex/issues/69148)), so under `workspace-write` a forked session cannot write to the attached folders and a resumed one keeps those it was created with. On Windows, `workspace-write` also needs a Codex sandbox configured (`sandbox = "elevated"` or `"unelevated"` under `[windows]` in Codex's `config.toml`); without one Codex runs read-only, and Switchboard leaves the extra directories off.
 
 ### Overview and working mode
 
