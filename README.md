@@ -372,20 +372,9 @@ The macOS build uses custom entitlements in `build/entitlements.mac.plist` to al
 
 ### Releasing
 
-Releases are driven by git tags. The GitHub Actions workflow builds for Windows and Linux and publishes to GitHub Releases:
+Every push to `main` goes through [semantic-release](https://semantic-release.gitbook.io/). When the new commits call for a release (`fix:` for a patch, `feat:` for a minor, `!` or `BREAKING CHANGE:` for a major), the GitHub Actions workflow builds for Windows and Linux, then waits for an approval on the `release` environment (Settings → Environments, with a required reviewer) before it creates the `vX.Y.Z` tag and publishes the release with its packages and notes. Approve before merging anything else: once `main` has moved on, that run publishes nothing and the next one asks again. Other commit types, and messages that are not [conventional](https://www.conventionalcommits.org/), release nothing. GitHub's default `Merge pull request #N` message is not conventional: squash the pull request under its title, or, to keep the history when merging from upstream, give the merge commit a title such as `feat: sync upstream`. The version in `package.json` is not updated; the workflow sets it in the packages.
 
-```bash
-git tag v1.1.0
-git push origin v1.1.0
-```
-
-The workflow leaves the release as a draft. Installed apps see it only once it is published. Keep versions at 1.1.0 or above, so they stay ahead of the fork's old `v1.0.x` tags.
-
-To release locally instead, set `GH_TOKEN` to a GitHub personal access token with `repo` scope and run:
-
-```bash
-npm run release
-```
+If publication fails after the tag was pushed, delete the draft release and the tag, then re-run all jobs of the latest run on `main`: a run for an older commit publishes nothing. For the same reason, avoid `[skip ci]` on `main` while a release is building; the next push catches up.
 
 ### Project structure
 
