@@ -138,6 +138,10 @@ jobs:
     needs: [version, build]
     if: github.event_name == 'push' && needs.version.outputs.version != ''
     runs-on: ubuntu-latest
+    # Installed apps update themselves from the release, so a person approves it.
+    # The required reviewer is set in the repository settings: without it, this
+    # job does not wait.
+    environment: release
     permissions:
       contents: write
     env:
