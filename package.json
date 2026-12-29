@@ -17,7 +17,6 @@
     "build:mac:arm64": "npm run bundle && electron-builder --mac --arm64 && node scripts/postinstall.js",
     "build:win": "npm run bundle && electron-builder --win",
     "build:linux": "npm run bundle && electron-builder --linux",
-    "release": "npm run bundle && electron-builder --publish always",
     "postinstall": "node scripts/postinstall.js",
     "bundle": "npm run bundle:codemirror && npm run bundle:pptx && npm run bundle:jsonc",
     "bundle:pptx": "esbuild public/pptx-preview.js --bundle --outfile=public/pptx-preview-bundle.js --format=iife --platform=browser --minify",
